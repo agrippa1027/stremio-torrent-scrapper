@@ -52,7 +52,7 @@ Use `HTTL jackett:tt0386676:5:16 FIELDS 1 <indexer_id>` to check an indexer's re
 
 Each search checks titles, categories, release quality, episode markers and sizes. It deduplicates by info hash, ranks releases, and checks TorBox availability in batches, even when Jackett results come from Redis. The result limit applies after availability checks. A successful search without matches returns `{"streams":[]}`.
 
-Set `torbox.cachedonly` to `true` to show only cached results or `false` to include uncached results marked `[add]`. Opening a playback URL creates or reuses the selected torrent in your account. An unfinished download returns HTTP 503 with a retry delay. A pack without the requested episode returns HTTP 404.
+Set `torbox.cachedonly` to `true` to show only cached results or `false` to include uncached results marked `[add]`. Opening a playback URL creates or reuses the selected torrent in your account. If search found a matching TorBox file ID, playback requests the download link directly with that ID. Otherwise, playback fetches the torrent details and selects the file. This lookup returns HTTP 503 with a retry delay for an unfinished download or HTTP 404 for a missing episode.
 
 Playback links point back to the addon. The process keeps up to 4,096 links for six hours. Repeat the search after a restart or if a link expires.
 

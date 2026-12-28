@@ -61,10 +61,12 @@ func (s *StreamService) appendAvailable(
 			Episode:       q.Episode,
 			SingleEpisode: c.Kind == filter.KindEpisode && len(c.Info.Episodes) == 1,
 		}
-		// With no file list, defer selection until playback.
-		_, matches := p.SelectFile(files)
-		if len(files) > 0 && !matches {
-			continue
+		if len(files) > 0 {
+			file, matches := p.SelectFile(files)
+			if !matches {
+				continue
+			}
+			p.CachedFileID = file.ID
 		}
 
 		results = append(results, Result{

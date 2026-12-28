@@ -18,6 +18,7 @@ type Playback struct {
 	Hash          string
 	Magnet        string
 	CachedOnly    bool
+	CachedFileID  *int
 	Season        int
 	Episode       int
 	SingleEpisode bool
@@ -35,6 +36,12 @@ func (c *Client) Resolve(ctx context.Context, p Playback) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	// Assume checkcached file IDs stay valid for requestdl after adding or
+	// reusing a torrent. Revisit this shortcut if TorBox remaps IDs.
+	if p.CachedFileID != nil {
+		return c.requestDownload(ctx, id, *p.CachedFileID)
+	}
+
 	torrent, err := c.getTorrent(ctx, id)
 	if err != nil {
 		return "", err
@@ -43,14 +50,13 @@ func (c *Client) Resolve(ctx context.Context, p Playback) (string, error) {
 		return "", ErrNotReady
 	}
 	file, ok := p.SelectFile(torrent.Files)
-	if !ok {
+	if !ok || file.ID == nil {
 		return "", ErrNoFile
 	}
-	return c.requestDownload(ctx, torrent.ID, file.ID)
+	return c.requestDownload(ctx, torrent.ID, *file.ID)
 }
 
-// SelectFile is used both to screen cached packs and to resolve the actual
-// TorBox file ID on play. File ID zero is valid.
+// SelectFile picks a video at search time or during playback if no ID was available.
 func (p Playback) SelectFile(files []TorrentFile) (TorrentFile, bool) {
 	var best, unmarked *TorrentFile
 	videos := 0

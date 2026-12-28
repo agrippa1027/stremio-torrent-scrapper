@@ -39,7 +39,7 @@ func (e *APIError) Error() string {
 }
 
 type TorrentFile struct {
-	ID        int    `json:"id"`
+	ID        *int   `json:"id"` // Zero is a valid file ID. An omitted ID stays nil.
 	Name      string `json:"name"`
 	ShortName string `json:"short_name"`
 	Size      int64  `json:"size"`

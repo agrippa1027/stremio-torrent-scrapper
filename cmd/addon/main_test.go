@@ -160,8 +160,24 @@ func TestDebugLogs(t *testing.T) {
 }
 
 func TestSeriesSearchAndPlayback(t *testing.T) {
+	for _, tc := range []struct {
+		name, files, fileID string
+		wantLookups         int
+	}{
+		{"cached ID", `[{"id":3,"name":"S05E01.mp4"},{"id":35,"name":"Season 5/S05E16.mkv"}]`, "35", 0},
+		{"cached ID zero", `[{"id":0,"name":"Season 5/S05E16.mkv"}]`, "0", 0},
+		{"missing ID", `[{"name":"Season 5/S05E16.mkv"}]`, "12", 2},
+		{"missing file list", `null`, "12", 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			testSeriesSearchAndPlayback(t, tc.files, tc.fileID, tc.wantLookups)
+		})
+	}
+}
+
+func testSeriesSearchAndPlayback(t *testing.T, files, fileID string, wantLookups int) {
 	cfg := testConfig()
-	creates, checks := 0, 0
+	creates, checks, lookups := 0, 0, 0
 	h := testHandler(t, cfg, func(r *http.Request) (int, string) {
 		q := r.URL.Query()
 		switch r.URL.Path {
@@ -181,7 +197,7 @@ func TestSeriesSearchAndPlayback(t *testing.T) {
 				t.Errorf("unexpected cache request: %v", q)
 			}
 			return 200, `{"success":true,"data":[
-				{"hash":"` + strings.ToUpper(cachedHash) + `","files":[{"id":35,"name":"Season 5/S05E16.mkv"}]},
+				{"hash":"` + strings.ToUpper(cachedHash) + `","files":` + files + `},
 				{"hash":"` + wrongPackHash + `","files":[{"name":"Season 5/S05E01.mkv"}]}]}`
 		case "/v1/api/torrents/createtorrent":
 			creates++
@@ -195,14 +211,15 @@ func TestSeriesSearchAndPlayback(t *testing.T) {
 		case "/v1/api/torrents/mylist":
 			return 200, `{"success":true,"data":[{"id":7,"hash":"` + cachedHash + `"}]}`
 		case "/v1/api/torrents/myitem":
+			lookups++
 			if q.Get("id") != "7" {
 				t.Errorf("wrong torrent: %v", q)
 			}
 			return 200, `{"success":true,"data":{"id":7,"download_present":true,"files":[
 				{"id":1,"name":"S05E01.mp4","size":4000},
-				{"id":0,"name":"Season 5/S05E16.mkv","size":2000}]}}`
+				{"id":12,"name":"Season 5/S05E16.mkv","size":2000}]}}`
 		case "/v1/api/torrents/requestdl":
-			if q.Get("token") != "torbox-key" || q.Get("file_id") != "0" || q.Get("torrent_id") != "7" || q.Get("redirect") != "false" {
+			if q.Get("token") != "torbox-key" || q.Get("file_id") != fileID || q.Get("torrent_id") != "7" || q.Get("redirect") != "false" {
 				t.Errorf("wrong file: %v", q)
 			}
 			return 200, `{"success":true,"data":"https://cdn.test/episode.mkv"}`
@@ -232,10 +249,13 @@ func TestSeriesSearchAndPlayback(t *testing.T) {
 	}
 	// Replay must also work when TorBox reports an existing torrent.
 	for range 2 {
-		w = get(t, h, s.URL+"?cached=0&episode=1", 307)
+		w = get(t, h, s.URL+"?cached=0&episode=1&file_id=99", 307)
 		if w.Header().Get("Location") != "https://cdn.test/episode.mkv" {
 			t.Fatalf("unexpected redirect: %v", w.Header())
 		}
+	}
+	if lookups != wantLookups {
+		t.Fatalf("got %d myitem calls, want %d", lookups, wantLookups)
 	}
 }
 

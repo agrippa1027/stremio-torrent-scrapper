@@ -16,7 +16,7 @@ func (data cacheTransport) RoundTrip(*http.Request) (*http.Response, error) {
 }
 
 func TestCheckCached(t *testing.T) {
-	files := map[string][]TorrentFile{"abc": {{ID: 1, Name: "movie.mkv"}}, "def": nil}
+	files := map[string][]TorrentFile{"abc": {{ID: new(1), Name: "movie.mkv"}}, "def": nil}
 	for _, tc := range []struct {
 		name string
 		data cacheTransport
@@ -52,10 +52,10 @@ func TestCheckCachedSkipsEmptyRequest(t *testing.T) {
 func TestSelectFile(t *testing.T) {
 	episode := Playback{Season: 5, Episode: 16}
 	single := Playback{Season: 5, Episode: 16, SingleEpisode: true}
-	wanted := TorrentFile{ID: 0, Name: "Season 05/S05E16.mkv", Size: 30}
-	wrong := TorrentFile{ID: 1, ShortName: "Show.S05E15.mp4", Size: 50}
-	sample := TorrentFile{ID: 2, Name: "Extras/S05E16.mkv", Size: 100}
-	unmarked := TorrentFile{ID: 3, Name: "video.webm", Size: 60}
+	wanted := TorrentFile{ID: new(0), Name: "Season 05/S05E16.mkv", Size: 30}
+	wrong := TorrentFile{ID: new(1), ShortName: "Show.S05E15.mp4", Size: 50}
+	sample := TorrentFile{ID: new(2), Name: "Extras/S05E16.mkv", Size: 100}
+	unmarked := TorrentFile{ID: new(3), Name: "video.webm", Size: 60}
 	for _, tc := range []struct {
 		name  string
 		p     Playback
@@ -70,12 +70,12 @@ func TestSelectFile(t *testing.T) {
 		{"explicit mismatch", single, []TorrentFile{wrong}, -1},
 		{"ambiguous unmarked", single, []TorrentFile{unmarked, wrong}, -1},
 		{"explicit match wins", single, []TorrentFile{unmarked, wanted}, 0},
-		{"largest match", episode, []TorrentFile{wanted, {ID: 5, ShortName: "S05E16.mp4", Size: 100}}, 5},
-		{"specials", Playback{Season: 0, Episode: 1}, []TorrentFile{{ID: 4, Name: "Show.S00E01.M4V"}, wrong}, 4},
+		{"largest match", episode, []TorrentFile{wanted, {ID: new(5), ShortName: "S05E16.mp4", Size: 100}}, 5},
+		{"specials", Playback{Season: 0, Episode: 1}, []TorrentFile{{ID: new(4), Name: "Show.S00E01.M4V"}, wrong}, 4},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			got, ok := tc.p.SelectFile(tc.files)
-			if ok != (tc.id >= 0) || (ok && got.ID != tc.id) {
+			if ok != (tc.id >= 0) || (ok && (got.ID == nil || *got.ID != tc.id)) {
 				t.Fatalf("got %+v, %v, want id %d", got, ok, tc.id)
 			}
 		})
