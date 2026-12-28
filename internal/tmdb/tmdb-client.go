@@ -54,16 +54,9 @@ func (c *Client) TitleByIMDB(ctx context.Context, imdbID string) (string, error)
 		return "", fmt.Errorf("imdb id is required")
 	}
 
-	if c.redis != nil {
-		cached, err := c.redis.Get(ctx, imdbID).Result()
-		switch {
-		case err == nil && cached != "":
-			return cached, nil
-		case ctx.Err() != nil:
-			return "", ctx.Err()
-		case err != nil && !errors.Is(err, redis.Nil):
-			c.logger.Warn("title cache unavailable", "error", err)
-		}
+	cached, err := c.cachedTitle(ctx, imdbID)
+	if err != nil || cached != "" {
+		return cached, err
 	}
 
 	findRequest, err := c.newFindRequest(ctx, imdbID)
@@ -97,6 +90,24 @@ func (c *Client) TitleByIMDB(ctx context.Context, imdbID string) (string, error)
 	}
 
 	return title, nil
+}
+
+func (c *Client) cachedTitle(ctx context.Context, imdbID string) (string, error) {
+	if c.redis == nil {
+		return "", nil
+	}
+
+	title, err := c.redis.Get(ctx, imdbID).Result()
+	if err == nil && title != "" {
+		return title, nil
+	}
+	if ctx.Err() != nil {
+		return "", ctx.Err()
+	}
+	if err != nil && !errors.Is(err, redis.Nil) {
+		c.logger.Warn("title cache unavailable", "error", err)
+	}
+	return "", nil
 }
 
 func (c *Client) newFindRequest(

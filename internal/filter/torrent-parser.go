@@ -25,17 +25,29 @@ func infoHash(s string) string {
 // Only pass magnets to TorBox. Jackett download links can include a local API key.
 func normalizeMagnet(rawHash, magnet string) (string, string) {
 	hash := infoHash(rawHash)
-	if u, err := url.Parse(magnet); err == nil && u.Scheme == "magnet" {
-		for _, xt := range u.Query()["xt"] {
-			if value, ok := strings.CutPrefix(strings.ToLower(xt), "urn:btih:"); ok {
-				if h := infoHash(value); h != "" && (hash == "" || hash == h) {
-					return h, magnet
-				}
-			}
-		}
+	if matched := magnetHash(magnet, hash); matched != "" {
+		return matched, magnet
 	}
 	if hash == "" {
 		return "", ""
 	}
 	return hash, "magnet:?xt=urn:btih:" + hash
+}
+
+func magnetHash(magnet, expected string) string {
+	u, err := url.Parse(magnet)
+	if err != nil || u.Scheme != "magnet" {
+		return ""
+	}
+	for _, xt := range u.Query()["xt"] {
+		value, ok := strings.CutPrefix(strings.ToLower(xt), "urn:btih:")
+		if !ok {
+			continue
+		}
+		hash := infoHash(value)
+		if hash != "" && (expected == "" || hash == expected) {
+			return hash
+		}
+	}
+	return ""
 }

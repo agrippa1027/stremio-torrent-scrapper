@@ -51,25 +51,25 @@ func Apply(results []jackett.Torrent, query jackett.SearchQuery, cfg config.Filt
 			continue
 		}
 
-		if i, ok := seen[r.InfoHash]; ok && candidates[i].Result.Seeds >= r.Seeds {
+		i, duplicate := seen[r.InfoHash]
+		if duplicate && candidates[i].Result.Seeds >= r.Seeds {
 			continue
 		}
 
 		info := release.Parse(r.Title)
-		if info.Error() != nil || (cfg.RequireTitleMatch && !release.MatchesTitle(info.Title, title)) ||
+		if info.Error() != nil ||
+			(cfg.RequireTitleMatch && !release.MatchesTitle(info.Title, title)) ||
 			resolutions[info.Resolution] < resolutions[cfg.MinResolution] {
 			continue
 		}
 
-		extra := extraQuality.FindString(r.Title)
-		if !cfg.AllowTrashQuality && slices.ContainsFunc(cfg.TrashQualities, func(q string) bool {
-			return q != "" && (strings.EqualFold(q, info.Quality) || strings.EqualFold(q, extra))
-		}) {
+		if !cfg.AllowTrashQuality && isTrashQuality(r.Title, info.Quality, cfg.TrashQualities) {
 			continue
 		}
 
 		kind := classify(info, query)
-		if kind == KindReject || (kind == KindSeasonPack && !cfg.AllowSeasonPacks) ||
+		if kind == KindReject ||
+			(kind == KindSeasonPack && !cfg.AllowSeasonPacks) ||
 			(kind == KindSeriesPack && !cfg.AllowSeriesPacks) {
 			continue
 		}
@@ -80,44 +80,45 @@ func Apply(results []jackett.Torrent, query jackett.SearchQuery, cfg config.Filt
 
 		c := Candidate{Result: r, Info: info, Kind: kind}
 		c.Score = score(c)
-		if i, ok := seen[r.InfoHash]; ok {
+		if duplicate {
 			candidates[i] = c
-		} else {
-			seen[r.InfoHash] = len(candidates)
-			candidates = append(candidates, c)
+			continue
 		}
+		seen[r.InfoHash] = len(candidates)
+		candidates = append(candidates, c)
 	}
 
 	slices.SortStableFunc(candidates, func(a, b Candidate) int { return cmp.Compare(b.Score, a.Score) })
 	return candidates
 }
 
+func isTrashQuality(title, quality string, blocked []string) bool {
+	extra := extraQuality.FindString(title)
+	return slices.ContainsFunc(blocked, func(q string) bool {
+		return q != "" && (strings.EqualFold(q, quality) || strings.EqualFold(q, extra))
+	})
+}
+
 func classify(info *release.Info, q jackett.SearchQuery) Kind {
-	if q.Type == jackett.QTypeMovie {
-		if len(info.Seasons) == 0 && len(info.Episodes) == 0 {
-			return KindMovie
-		}
+	movie := q.Type == jackett.QTypeMovie
+	switch {
+	case movie && len(info.Seasons) == 0 && len(info.Episodes) == 0:
+		return KindMovie
+	case movie:
 		return KindReject
-	}
-	if len(info.Episodes) > 0 {
-		if release.MatchesEpisode(info, q.Season, q.Episode) {
-			return KindEpisode
-		}
+	case release.MatchesEpisode(info, q.Season, q.Episode):
+		return KindEpisode
+	case len(info.Episodes) > 0:
 		return KindReject
-	}
-	if len(info.Seasons) == 0 {
-		if info.Complete {
-			return KindSeriesPack
-		}
+	case len(info.Seasons) == 0 && info.Complete:
+		return KindSeriesPack
+	case !slices.Contains(info.Seasons, q.Season):
 		return KindReject
-	}
-	if !slices.Contains(info.Seasons, q.Season) {
-		return KindReject
-	}
-	if len(info.Seasons) == 1 {
+	case len(info.Seasons) == 1:
 		return KindSeasonPack
+	default:
+		return KindSeriesPack
 	}
-	return KindSeriesPack
 }
 
 func validCategory(categories []uint, typ jackett.QType, allowAdult bool) bool {
@@ -141,13 +142,14 @@ func validSize(r jackett.Torrent, info *release.Info, kind Kind, cfg config.Filt
 	if kind == KindMovie {
 		return true
 	}
+	// File counts cover the entire pack, including multi-season releases.
+	pack := kind == KindSeasonPack || kind == KindSeriesPack
 	episodes := 1
-	if kind == KindSeasonPack || kind == KindSeriesPack {
-		// File counts cover the entire pack, including multi-season releases.
+	switch {
+	case pack && r.Files > 0:
 		episodes = int(min(r.Files, 60))
-		if episodes == 0 {
-			episodes = cfg.DefaultEpisodeCount * max(1, len(info.Seasons))
-		}
+	case pack:
+		episodes = cfg.DefaultEpisodeCount * max(1, len(info.Seasons))
 	}
 	perEpisode := r.Size / uint64(episodes)
 	return perEpisode >= cfg.MinPerEpisodeMB<<20 && perEpisode <= cfg.MaxPerEpisodeMB<<20

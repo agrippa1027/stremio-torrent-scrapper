@@ -172,6 +172,50 @@ func TestSeriesSearchAndPlayback(t *testing.T) {
 	}
 }
 
+func TestSearchStopsWhenCacheBatchesFillLimit(t *testing.T) {
+	cfg := testConfig()
+	cfg.Filter.MaxResults = 2
+	var movies strings.Builder
+	for i := range 201 {
+		movies.WriteString(item("The.Matrix.1999.1080p", fmt.Sprintf("%040x", i+1)))
+	}
+
+	checks := 0
+	h := testHandler(t, cfg, func(r *http.Request) (int, string) {
+		switch r.URL.Path {
+		case "/3/find/tt0133093":
+			return 200, `{"movie_results":[{"title":"The Matrix"}]}`
+		case "/api/v2.0/indexers/all/results/torznab":
+			return 200, rss(movies.String())
+		case "/v1/api/torrents/checkcached":
+			checks++
+		default:
+			t.Errorf("unexpected request %s", r.URL)
+			return 500, ""
+		}
+
+		hashes := strings.Split(r.URL.Query().Get("hash"), ",")
+		if len(hashes) != 100 {
+			t.Errorf("cache request %d has %d hashes", checks, len(hashes))
+			return 500, ""
+		}
+		// One match in the first batch, two in the second. No file lists.
+		if checks == 1 {
+			return 200, fmt.Sprintf(`{"success":true,"data":{%q:{}}}`, hashes[99])
+		}
+		return 200, fmt.Sprintf(`{"success":true,"data":{%q:{},%q:{}}}`, hashes[0], hashes[1])
+	})
+
+	w := get(t, h, "http://addon.test/stream/movie/tt0133093.json", 200)
+	var res struct{ Streams []json.RawMessage }
+	if err := json.Unmarshal(w.Body.Bytes(), &res); err != nil {
+		t.Fatal(err)
+	}
+	if len(res.Streams) != 2 || checks != 2 {
+		t.Fatalf("got %d streams from %d cache requests, want 2 of each", len(res.Streams), checks)
+	}
+}
+
 func TestUncachedMovie(t *testing.T) {
 	cfg := testConfig()
 	cfg.Torbox.CachedOnly = false

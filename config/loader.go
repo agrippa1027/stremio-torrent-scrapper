@@ -26,10 +26,11 @@ func Load() (Config, error) {
 	// false, 0 or "". Keep that distinction at the configuration boundary.
 	var fields map[string]map[string]any
 	decoder := yaml.NewDecoder(bytes.NewReader(data))
-	if err := decoder.Decode(&fields); err != nil {
-		if errors.Is(err, io.EOF) {
-			return Config{}, errors.New("config.yml is empty")
-		}
+	err = decoder.Decode(&fields)
+	if errors.Is(err, io.EOF) {
+		return Config{}, errors.New("config.yml is empty")
+	}
+	if err != nil {
 		return Config{}, fmt.Errorf("parse config.yml: %w", err)
 	}
 	if err := decoder.Decode(new(yaml.Node)); err != io.EOF {
@@ -56,14 +57,22 @@ func Load() (Config, error) {
 	return cfg, nil
 }
 
-func (cfg *Config) loadEnv() error {
+func readDotEnv() (map[string]string, error) {
 	file, err := godotenv.Read(".env")
-	if err != nil && !errors.Is(err, os.ErrNotExist) {
-		if pathErr, ok := errors.AsType[*os.PathError](err); ok {
-			return pathErr
-		}
-		// The dotenv parser includes the offending line, which may contain a secret.
-		return errors.New("invalid .env syntax")
+	if err == nil || errors.Is(err, os.ErrNotExist) {
+		return file, nil
+	}
+	if pathErr, ok := errors.AsType[*os.PathError](err); ok {
+		return nil, pathErr
+	}
+	// The dotenv parser includes the offending line, which may contain a secret.
+	return nil, errors.New("invalid .env syntax")
+}
+
+func (cfg *Config) loadEnv() error {
+	file, err := readDotEnv()
+	if err != nil {
+		return err
 	}
 
 	lookup := func(key string) (string, bool) {
@@ -90,20 +99,32 @@ func (cfg *Config) loadEnv() error {
 	cfg.Redis.Username, _ = lookup("REDIS_USERNAME")
 	cfg.Redis.Password, _ = lookup("REDIS_PASSWORD")
 
-	if port, ok := lookup("PORT"); ok {
-		cfg.Server.Port, err = strconv.Atoi(port)
-		if err != nil || !validPort(cfg.Server.Port) {
-			errs = append(errs, errors.New("PORT must be an integer between 1 and 65535"))
-		}
-	} else if cfg.Server.Port == 0 {
-		errs = append(errs, errors.New("PORT or server.port is required"))
+	if err := cfg.Server.loadPort(lookup("PORT")); err != nil {
+		errs = append(errs, err)
 	}
 
-	if level := required("LOG_LEVEL"); level != "" {
-		cfg.Server.LogLevel, err = log.ParseLevel(level)
-		if err != nil {
-			errs = append(errs, errors.New("LOG_LEVEL must be debug, info, warn, error or fatal"))
-		}
+	level := required("LOG_LEVEL")
+	if level == "" {
+		return errors.Join(errs...)
+	}
+	cfg.Server.LogLevel, err = log.ParseLevel(level)
+	if err != nil {
+		errs = append(errs, errors.New("LOG_LEVEL must be debug, info, warn, error or fatal"))
 	}
 	return errors.Join(errs...)
+}
+
+func (s *ServerConfig) loadPort(value string, provided bool) error {
+	if !provided && s.Port == 0 {
+		return errors.New("PORT or server.port is required")
+	}
+	if !provided {
+		return nil
+	}
+	port, err := strconv.Atoi(value)
+	if err != nil || !validPort(port) {
+		return errors.New("PORT must be an integer between 1 and 65535")
+	}
+	s.Port = port
+	return nil
 }

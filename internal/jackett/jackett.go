@@ -43,22 +43,30 @@ func New(opt Options, httpClient *http.Client) (*Client, error) {
 	return &Client{client: j}, nil
 }
 
-func (j *Client) Search(ctx context.Context, query SearchQuery) ([]Torrent, error) {
-	var req, packs *jackett.FetchRequest
-	switch query.Type {
-	case QTypeMovie:
-		req = jackett.NewMovieSearch().WithQuery(query.Title).Build()
-	case QTypeSeries:
-		tv := jackett.NewTVSearch().WithQuery(query.Title).WithSeason(uint(query.Season))
-		req = tv.WithEpisode(uint(query.Episode)).Build()
-		if query.IncludePacks {
-			packs = tv.Build()
-		}
-	default:
-		return nil, fmt.Errorf("unsupported search type: %s", query.Type)
+func searchRequests(query SearchQuery) (*jackett.FetchRequest, *jackett.FetchRequest, error) {
+	if query.Type == QTypeMovie {
+		return jackett.NewMovieSearch().WithQuery(query.Title).Build(), nil, nil
+	}
+	if query.Type != QTypeSeries {
+		return nil, nil, fmt.Errorf("unsupported search type: %s", query.Type)
+	}
+
+	tv := jackett.NewTVSearch().WithQuery(query.Title).WithSeason(uint(query.Season))
+	episode := tv.WithEpisode(uint(query.Episode)).Build()
+	if !query.IncludePacks {
+		return episode, nil, nil
 	}
 
 	// Some indexers exclude all season packs when given an episode number.
+	return episode, tv.Build(), nil
+}
+
+func (j *Client) Search(ctx context.Context, query SearchQuery) ([]Torrent, error) {
+	req, packs, err := searchRequests(query)
+	if err != nil {
+		return nil, err
+	}
+
 	var extra []jackett.Result
 	var packErr error
 	var wg sync.WaitGroup

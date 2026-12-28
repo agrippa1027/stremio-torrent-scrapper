@@ -23,23 +23,23 @@ func parseQuery(typ, raw string) (stream.SearchQuery, bool) {
 	if !ok || !imdbID.MatchString(q.ID) {
 		return q, false
 	}
-	switch q.Type {
-	case jackett.QTypeMovie:
+	if q.Type == jackett.QTypeMovie {
 		return q, len(parts) == 1
-	case jackett.QTypeSeries:
-		if len(parts) != 3 || !number.MatchString(parts[1]) || !number.MatchString(parts[2]) {
-			return q, false
-		}
-		var err error
-		q.Season, err = strconv.Atoi(parts[1])
-		if err != nil {
-			return q, false
-		}
-		q.Episode, err = strconv.Atoi(parts[2])
-		return q, err == nil && q.Episode > 0
-	default:
+	}
+	if q.Type != jackett.QTypeSeries || len(parts) != 3 {
 		return q, false
 	}
+	if !number.MatchString(parts[1]) || !number.MatchString(parts[2]) {
+		return q, false
+	}
+
+	var err error
+	q.Season, err = strconv.Atoi(parts[1])
+	if err != nil {
+		return q, false
+	}
+	q.Episode, err = strconv.Atoi(parts[2])
+	return q, err == nil && q.Episode > 0
 }
 
 func (a *Addon) streamHandler(w http.ResponseWriter, r *http.Request) {

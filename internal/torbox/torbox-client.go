@@ -10,6 +10,7 @@ import (
 	"mime/multipart"
 	"net/http"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -75,12 +76,13 @@ func New(opts Options, httpClient *http.Client) (*Client, error) {
 
 // CheckCached returns only cached hashes. TorBox may omit the file list.
 func (c *Client) CheckCached(ctx context.Context, hashes []string, listFiles bool) (map[string][]TorrentFile, error) {
+	if len(hashes) == 0 {
+		return map[string][]TorrentFile{}, nil
+	}
+
 	ctx, cancel := context.WithTimeout(ctx, c.timeout)
 	defer cancel()
-	result := make(map[string][]TorrentFile)
-	if len(hashes) == 0 {
-		return result, nil
-	}
+
 	q := url.Values{
 		"hash":       {strings.Join(hashes, ",")},
 		"format":     {"list"},
@@ -90,42 +92,60 @@ func (c *Client) CheckCached(ctx context.Context, hashes []string, listFiles boo
 	if err := c.doJSON(ctx, "checkcached", q, nil, "", &raw); err != nil {
 		return nil, err
 	}
+
+	// TorBox can return an object keyed by hash even with format=list.
 	if len(raw) > 0 && raw[0] == '{' {
-		var byHash map[string]Torrent
-		if err := json.Unmarshal(raw, &byHash); err != nil {
-			return nil, err
-		}
-		for hash, item := range byHash {
-			result[strings.ToLower(hash)] = item.Files
-		}
-	} else {
-		var items []Torrent
-		if err := json.Unmarshal(raw, &items); err != nil {
-			return nil, err
-		}
-		for _, item := range items {
-			result[strings.ToLower(item.Hash)] = item.Files
-		}
+		return decodeCachedByHash(raw)
+	}
+	return decodeCachedList(raw)
+}
+
+func decodeCachedList(raw []byte) (map[string][]TorrentFile, error) {
+	var items []Torrent
+	if err := json.Unmarshal(raw, &items); err != nil {
+		return nil, err
+	}
+	result := make(map[string][]TorrentFile, len(items))
+	for _, item := range items {
+		result[strings.ToLower(item.Hash)] = item.Files
 	}
 	return result, nil
 }
 
-func (c *Client) createTorrent(ctx context.Context, magnet string, cachedOnly bool) (int, error) {
-	var result struct {
-		TorrentID int `json:"torrent_id"`
+func decodeCachedByHash(raw []byte) (map[string][]TorrentFile, error) {
+	var byHash map[string]Torrent
+	if err := json.Unmarshal(raw, &byHash); err != nil {
+		return nil, err
 	}
+	result := make(map[string][]TorrentFile, len(byHash))
+	for hash, item := range byHash {
+		result[strings.ToLower(hash)] = item.Files
+	}
+	return result, nil
+}
+
+func writeTorrentFields(writer *multipart.Writer, magnet string, cachedOnly bool) error {
+	if err := writer.WriteField("magnet", magnet); err != nil {
+		return err
+	}
+	if !cachedOnly {
+		return nil
+	}
+	return writer.WriteField("add_only_if_cached", "true")
+}
+
+func (c *Client) createTorrent(ctx context.Context, magnet string, cachedOnly bool) (int, error) {
 	body := &bytes.Buffer{}
 	writer := multipart.NewWriter(body)
-	if err := writer.WriteField("magnet", magnet); err != nil {
+	if err := writeTorrentFields(writer, magnet, cachedOnly); err != nil {
 		return 0, err
-	}
-	if cachedOnly {
-		if err := writer.WriteField("add_only_if_cached", "true"); err != nil {
-			return 0, err
-		}
 	}
 	if err := writer.Close(); err != nil {
 		return 0, err
+	}
+
+	var result struct {
+		TorrentID int `json:"torrent_id"`
 	}
 	err := c.doJSON(ctx, "createtorrent", nil, body, writer.FormDataContentType(), &result)
 	if err != nil {
@@ -160,10 +180,10 @@ func (c *Client) findTorrentByHash(ctx context.Context, hash string) (int, error
 		if err := c.doJSON(ctx, "mylist", q, nil, "", &list); err != nil {
 			return 0, err
 		}
-		for _, t := range list {
-			if strings.EqualFold(t.Hash, hash) {
-				return t.ID, nil
-			}
+
+		i := slices.IndexFunc(list, func(t Torrent) bool { return strings.EqualFold(t.Hash, hash) })
+		if i >= 0 {
+			return list[i].ID, nil
 		}
 		if len(list) < pageSize {
 			return 0, errors.New("duplicate torrent missing from TorBox account")
@@ -203,12 +223,11 @@ func (c *Client) doJSON(ctx context.Context, endpoint string, query url.Values, 
 	}
 	req.Header.Set("Authorization", "Bearer "+c.apiKey)
 	resp, err := c.http.Do(req)
+	// requestdl uses a query token. Do not propagate the request URL.
+	if urlErr, ok := errors.AsType[*url.Error](err); ok {
+		err = urlErr.Err
+	}
 	if err != nil {
-		// requestdl uses a query token. Do not propagate the request URL.
-		var urlErr *url.Error
-		if errors.As(err, &urlErr) {
-			err = urlErr.Err
-		}
 		return fmt.Errorf("TorBox %s: %w", endpoint, err)
 	}
 	defer resp.Body.Close()

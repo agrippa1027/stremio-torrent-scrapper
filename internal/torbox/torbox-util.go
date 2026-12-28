@@ -52,33 +52,51 @@ func (c *Client) Resolve(ctx context.Context, p Playback) (string, error) {
 // SelectFile is used both to screen cached packs and to resolve the actual
 // TorBox file ID on play. File ID zero is valid.
 func (p Playback) SelectFile(files []TorrentFile) (TorrentFile, bool) {
-	var best, single TorrentFile
-	var found, unmarked bool
+	var best, unmarked *TorrentFile
 	videos := 0
-	for _, f := range files {
-		name := f.Name
-		if !release.IsVideoFile(name) {
-			name = f.ShortName
-		}
-		if !release.IsVideoFile(name) || release.IsSampleFile(f.Name) || release.IsSampleFile(f.ShortName) {
+	for i := range files {
+		file := &files[i]
+		name := file.videoName()
+		if name == "" {
 			continue
 		}
 		videos++
-		if p.Episode > 0 {
-			info := release.ParseFile(name)
-			if !release.MatchesEpisode(info, p.Season, p.Episode) {
-				if info.Error() == nil && len(info.Seasons) == 0 && len(info.Episodes) == 0 {
-					single, unmarked = f, true
-				}
-				continue
-			}
+
+		matches, noMarkers := p.matchVideo(name)
+		if noMarkers {
+			unmarked = file
 		}
-		if !found || f.Size > best.Size {
-			best, found = f, true
+		if matches && (best == nil || file.Size > best.Size) {
+			best = file
 		}
 	}
-	if !found && p.SingleEpisode && videos == 1 && unmarked {
-		return single, true
+
+	if best != nil {
+		return *best, true
 	}
-	return best, found
+	if p.SingleEpisode && videos == 1 && unmarked != nil {
+		return *unmarked, true
+	}
+	return TorrentFile{}, false
+}
+
+func (f TorrentFile) videoName() string {
+	name := f.Name
+	if !release.IsVideoFile(name) {
+		name = f.ShortName
+	}
+	if !release.IsVideoFile(name) || release.IsSampleFile(f.Name) || release.IsSampleFile(f.ShortName) {
+		return ""
+	}
+	return name
+}
+
+func (p Playback) matchVideo(name string) (matches, unmarked bool) {
+	if p.Episode <= 0 {
+		return true, false
+	}
+	info := release.ParseFile(name)
+	matches = release.MatchesEpisode(info, p.Season, p.Episode)
+	unmarked = info.Error() == nil && len(info.Seasons) == 0 && len(info.Episodes) == 0
+	return matches, unmarked
 }

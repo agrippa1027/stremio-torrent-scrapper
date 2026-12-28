@@ -82,6 +82,26 @@ func TestNormalizeDeduplicateAndRank(t *testing.T) {
 	}
 }
 
+func TestNormalizeMagnet(t *testing.T) {
+	canonical := "magnet:?xt=urn:btih:" + hashA
+	multiple := "magnet:?xt=urn:other:1&xt=urn:btih:bad&xt=urn:btih:" + hashB + "&xt=URN:BTIH:" + strings.ToUpper(hashA)
+	for _, tc := range []struct {
+		hash, magnet         string
+		wantHash, wantMagnet string
+	}{
+		{hashA, multiple, hashA, multiple},
+		{"", multiple, hashB, multiple},
+		{hashA, "magnet:?xt=urn:btih:" + hashB, hashA, canonical},
+		{hashA, "https://indexer.test/private", hashA, canonical},
+		{"", "https://indexer.test/private", "", ""},
+	} {
+		hash, magnet := normalizeMagnet(tc.hash, tc.magnet)
+		if hash != tc.wantHash || magnet != tc.wantMagnet {
+			t.Errorf("normalizeMagnet(%q, %q) = %q, %q, want %q, %q", tc.hash, tc.magnet, hash, magnet, tc.wantHash, tc.wantMagnet)
+		}
+	}
+}
+
 func TestMovieCategories(t *testing.T) {
 	var rows []jackett.Torrent
 	for i, cat := range [][]uint{{2000, 6000}, {5000}, {2040}} {

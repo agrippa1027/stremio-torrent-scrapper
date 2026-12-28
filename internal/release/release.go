@@ -25,14 +25,18 @@ func ParseFile(name string) *Info {
 	name = strings.ReplaceAll(name, "\\", "/")
 	file := path.Base(name)
 	info := Parse(strings.TrimSuffix(file, path.Ext(file)))
+	if len(info.Seasons) > 0 || len(info.Episodes) == 0 {
+		return info
+	}
+
 	// An episode number alone can be disambiguated by its season folder.
-	if len(info.Seasons) == 0 && len(info.Episodes) > 0 {
-		if dir := path.Dir(name); dir != "." {
-			parent := Parse(path.Base(dir))
-			if len(parent.Seasons) == 1 && len(parent.Episodes) == 0 {
-				info.Seasons = parent.Seasons
-			}
-		}
+	dir := path.Dir(name)
+	if dir == "." {
+		return info
+	}
+	parent := Parse(path.Base(dir))
+	if len(parent.Seasons) == 1 && len(parent.Episodes) == 0 {
+		info.Seasons = parent.Seasons
 	}
 	return info
 }
