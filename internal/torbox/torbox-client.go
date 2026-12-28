@@ -14,6 +14,10 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"golang.org/x/sync/singleflight"
+
+	"scrapper/internal/cache"
 )
 
 type Client struct {
@@ -21,12 +25,17 @@ type Client struct {
 	apiKey  string
 	http    *http.Client
 	timeout time.Duration
+
+	redis         cache.StringStore
+	torrentPrefix string
+	adds          singleflight.Group
 }
 
 type Options struct {
 	APIKey  string
 	BaseURL string
 	Timeout int
+	Cache   cache.StringStore
 }
 
 type APIError struct {
@@ -67,10 +76,12 @@ func New(opts Options, httpClient *http.Client) (*Client, error) {
 		return nil, errors.New("HTTP client is required")
 	}
 	return &Client{
-		baseURL: base,
-		apiKey:  opts.APIKey,
-		http:    httpClient,
-		timeout: time.Duration(opts.Timeout) * time.Second,
+		baseURL:       base,
+		apiKey:        opts.APIKey,
+		http:          httpClient,
+		timeout:       time.Duration(opts.Timeout) * time.Second,
+		redis:         opts.Cache,
+		torrentPrefix: torrentPrefix(opts),
 	}, nil
 }
 
@@ -164,7 +175,7 @@ func (c *Client) getTorrent(ctx context.Context, id int) (Torrent, error) {
 		return Torrent{}, err
 	}
 	if item.ID != id {
-		return Torrent{}, errors.New("TorBox torrent not found")
+		return Torrent{}, errTorrentNotFound
 	}
 	return item, nil
 }

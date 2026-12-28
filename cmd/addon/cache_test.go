@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -15,6 +16,7 @@ import (
 	"github.com/redis/go-redis/v9"
 
 	"scrapper/internal/jackett"
+	"scrapper/internal/torbox"
 )
 
 type cacheFixture struct {
@@ -209,4 +211,108 @@ func TestJackettCacheSeparatesIndexersAndKeepsHitsDuringCooldown(t *testing.T) {
 	if first.Load() != 4 || second.Load() != 4 {
 		t.Fatalf("expected four live calls per source, got %d and %d", first.Load(), second.Load())
 	}
+}
+
+func TestTorBoxSeasonPackPlayback(t *testing.T) {
+	var store cacheFixture
+	var creates, downloads int
+	upstream := fixtureTransport(func(r *http.Request) (int, string) {
+		switch r.URL.Path {
+		case "/3/find/tt0903747":
+			return 200, `{"tv_results":[{"name":"Breaking Bad"}]}`
+		case "/api/v2.0/indexers/example/results/torznab":
+			return 200, rss(item("Breaking.Bad.S05.1080p", cachedHash))
+		case "/v1/api/torrents/checkcached":
+			return 200, fmt.Sprintf(`{"success":true,"data":{%q:{"files":[
+				{"id":0,"name":"S05E01.mkv"},{"id":5,"name":"S05E02.mkv"}]}}}`, cachedHash)
+		case "/v1/api/torrents/createtorrent":
+			creates++
+			return 200, `{"success":true,"data":{"torrent_id":42}}`
+		case "/v1/api/torrents/requestdl":
+			downloads++
+			q := r.URL.Query()
+			if q.Get("torrent_id") != "42" {
+				t.Error("wrong season pack")
+			}
+			return 200, fmt.Sprintf(`{"success":true,"data":"https://cdn.test/%s.mkv"}`, q.Get("file_id"))
+		default:
+			t.Errorf("unexpected request %s", r.URL.Path)
+			return 500, ""
+		}
+	})
+	h, err := newHandler(testConfig(), &http.Client{Transport: upstream.withIndexers("example")}, &store, log.Default())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i, fileID := range []string{"0", "5"} {
+		w := get(t, h, fmt.Sprintf("/stream/series/tt0903747:5:%d.json", i+1), 200)
+		var res struct{ Streams []struct{ URL string } }
+		if err := json.Unmarshal(w.Body.Bytes(), &res); err != nil || len(res.Streams) != 1 {
+			t.Fatalf("expected season pack, got %s", w.Body)
+		}
+		w = get(t, h, res.Streams[0].URL, 307)
+		if w.Header().Get("Location") != "https://cdn.test/"+fileID+".mkv" {
+			t.Fatalf("wrong file for episode %d", i+1)
+		}
+	}
+	if creates != 1 || downloads != 2 {
+		t.Fatalf("got %d adds and %d download links for two episodes", creates, downloads)
+	}
+}
+
+func TestTorBoxRefreshesMissingTorrentOnce(t *testing.T) {
+	var store cacheFixture
+	var creates, lists, downloads int
+	transport := fixtureTransport(func(r *http.Request) (int, string) {
+		switch r.URL.Path {
+		case "/v1/api/torrents/createtorrent":
+			creates++
+			if creates == 1 {
+				return 409, `{"success":false,"error":"DUPLICATE_ITEM"}`
+			}
+			return 200, `{"success":true,"data":{"torrent_id":9}}`
+		case "/v1/api/torrents/mylist":
+			lists++
+			return 200, fmt.Sprintf(`{"success":true,"data":[{"id":7,"hash":%q}]}`, cachedHash)
+		case "/v1/api/torrents/requestdl":
+			downloads++
+			id := r.URL.Query().Get("torrent_id")
+			if id == "7" && downloads > 1 {
+				return 404, `{"success":false,"error":"ITEM_NOT_FOUND"}`
+			}
+			if downloads == 4 {
+				return 429, `{"success":false,"error":"COOLDOWN_LIMIT"}`
+			}
+			return 200, fmt.Sprintf(`{"success":true,"data":"https://cdn.test/%s"}`, id)
+		default:
+			t.Errorf("unexpected request %s", r.URL.Path)
+			return 500, ""
+		}
+	})
+	opts := torbox.Options{BaseURL: "https://torbox.test/v1/api", APIKey: "private-key", Timeout: 1, Cache: &store}
+	client, err := torbox.New(opts, &http.Client{Transport: transport})
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := torbox.Playback{Hash: cachedHash, Magnet: "magnet:?xt=urn:btih:" + cachedHash, CachedOnly: true, CachedFileID: new(0)}
+	for i, want := range []string{"7", "9", "", "9"} {
+		link, err := client.Resolve(t.Context(), p)
+		if want == "" {
+			if apiErr, ok := errors.AsType[*torbox.APIError](err); !ok || apiErr.Code != "COOLDOWN_LIMIT" {
+				t.Fatalf("expected rate limit without retry, got %v", err)
+			}
+		} else if err != nil || link != "https://cdn.test/"+want {
+			t.Fatalf("play %d got %q, %v", i, link, err)
+		}
+	}
+	if creates != 2 || lists != 1 || downloads != 5 {
+		t.Fatalf("got %d adds, %d lists, %d downloads", creates, lists, downloads)
+	}
+	store.entries.Range(func(k, v any) bool {
+		entry := v.(cacheEntry)
+		if strings.Contains(k.(string), opts.APIKey) || entry.ttl != 24*time.Hour || entry.value != "9" {
+			t.Error("expected a scoped, refreshed 24-hour torrent ID")
+		}
+		return true
+	})
 }

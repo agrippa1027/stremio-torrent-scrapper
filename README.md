@@ -26,7 +26,7 @@ At startup the addon reads `config.yml` and an optional `.env` from the working 
 - Specify the listening port with `PORT` or `server.port` in YAML. `PORT` takes precedence.
 - Provide the manifest ID, name, version, resources, types and catalogs. Use `manifest.types` (plural) with `movie`, `series` or both. Use `catalogs: []` for no catalogs. The description and logo are optional.
 - Set a `baseurl` and a positive `timeout` in seconds for each of Jackett, TMDB and TorBox. Specify `torbox.cachedonly` and every `filter` setting, including `trashqualities`. Write `false`, `0` or `""` explicitly where applicable.
-- Omit the entire `redis` section to disable both the TMDB and Jackett caches. If enabled, specify `host`, `port` and `db`, including `db: 0` for database zero. Keep credentials in `REDIS_USERNAME` and `REDIS_PASSWORD` in the environment or `.env`. Leave the username blank for password-only authentication.
+- Omit the entire `redis` section to disable caching of TMDB titles, Jackett results and TorBox torrent IDs. If enabled, specify `host`, `port` and `db`, including `db: 0` for database zero. Keep credentials in `REDIS_USERNAME` and `REDIS_PASSWORD` in the environment or `.env`. Leave the username blank for password-only authentication.
 
 ## Search and playback
 
@@ -53,6 +53,8 @@ Use `HTTL jackett:tt0386676:5:16 FIELDS 1 <indexer_id>` to check an indexer's re
 Each search checks titles, categories, release quality, episode markers and sizes. It deduplicates by info hash, ranks releases, and checks TorBox availability in batches, even when Jackett results come from Redis. The result limit applies after availability checks. A successful search without matches returns `{"streams":[]}`.
 
 Set `torbox.cachedonly` to `true` to show only cached results or `false` to include uncached results marked `[add]`. Opening a playback URL creates or reuses the selected torrent in your account. If search found a matching TorBox file ID, playback requests the download link directly with that ID. Otherwise, playback fetches the torrent details and selects the file. This lookup returns HTTP 503 with a retry delay for an unfinished download or HTTP 404 for a missing episode.
+
+Redis stores the TorBox torrent ID for 24 hours under `torbox:<account_fingerprint>:<info_hash>`. Episodes in the same pack reuse that ID and request separate links for their own files. If TorBox reports that the torrent is missing from the account, playback refreshes the ID once.
 
 Playback links point back to the addon. The process keeps up to 4,096 links for six hours. Repeat the search after a restart or if a link expires.
 

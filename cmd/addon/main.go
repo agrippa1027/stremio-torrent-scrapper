@@ -96,6 +96,7 @@ func newHandler(cfg config.Config, httpClient *http.Client, store cache.Store, l
 		BaseURL: cfg.Torbox.BaseURL,
 		APIKey:  cfg.Torbox.APIKey,
 		Timeout: cfg.Torbox.Timeout,
+		Cache:   store,
 	}, httpClient)
 	if err != nil {
 		return nil, err

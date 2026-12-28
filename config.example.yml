@@ -17,7 +17,7 @@ tmdb:
   baseurl: https://api.themoviedb.org/3
   timeout: 30
 
-# Omit this section to disable TMDB title and Jackett result caching.
+# Omit this section to disable caching of TMDB titles, Jackett results and TorBox torrent IDs.
 # Set REDIS_USERNAME and REDIS_PASSWORD in the environment if needed.
 redis:
   host: localhost

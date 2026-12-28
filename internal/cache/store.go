@@ -1,4 +1,4 @@
-// Package cache defines the Redis operations shared by TMDB and Jackett.
+// Package cache defines the Redis operations used by the addon.
 package cache
 
 import (

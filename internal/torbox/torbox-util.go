@@ -3,14 +3,14 @@ package torbox
 import (
 	"context"
 	"errors"
-	"strings"
 
 	"scrapper/internal/release"
 )
 
 var (
-	ErrNotReady = errors.New("torrent is not ready")
-	ErrNoFile   = errors.New("no matching video file")
+	ErrNotReady        = errors.New("torrent is not ready")
+	ErrNoFile          = errors.New("no matching video file")
+	errTorrentNotFound = errors.New("TorBox torrent not found")
 )
 
 // Playback is created from a filtered search result and kept server-side.
@@ -28,14 +28,24 @@ func (c *Client) Resolve(ctx context.Context, p Playback) (string, error) {
 	ctx, cancel := context.WithTimeout(ctx, c.timeout)
 	defer cancel()
 
-	id, err := c.createTorrent(ctx, p.Magnet, p.CachedOnly)
-	var apiErr *APIError
-	if errors.As(err, &apiErr) && strings.EqualFold(apiErr.Code, "DUPLICATE_ITEM") {
-		id, err = c.findTorrentByHash(ctx, p.Hash)
-	}
+	ref, err := c.torrentID(ctx, p, 0)
 	if err != nil {
 		return "", err
 	}
+	link, err := c.resolveFile(ctx, p, ref.id)
+	if !ref.cached || !torrentMissing(err) {
+		return link, err
+	}
+
+	// The torrent may have been removed from the account since the last play.
+	ref, err = c.torrentID(ctx, p, ref.id)
+	if err != nil {
+		return "", err
+	}
+	return c.resolveFile(ctx, p, ref.id)
+}
+
+func (c *Client) resolveFile(ctx context.Context, p Playback, id int) (string, error) {
 	// Assume checkcached file IDs stay valid for requestdl after adding or
 	// reusing a torrent. Revisit this shortcut if TorBox remaps IDs.
 	if p.CachedFileID != nil {
