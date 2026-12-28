@@ -1,0 +1,207 @@
+package main
+
+import (
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+
+	"charm.land/log/v2"
+
+	"scrapper/config"
+)
+
+const (
+	cachedHash    = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	uncachedHash  = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+	wrongPackHash = "cccccccccccccccccccccccccccccccccccccccc"
+)
+
+// All requests use an in-process transport, including Jackett's parallel lookups.
+type fixtureTransport func(*http.Request) (int, string)
+
+func (f fixtureTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	code, body := f(r)
+	return &http.Response{StatusCode: code, Body: io.NopCloser(strings.NewReader(body)), Header: make(http.Header)}, nil
+}
+
+func testConfig() config.Config {
+	return config.Config{
+		TMDB:    config.TMDBOptions{APIKey: "tmdb-key", BaseURL: "https://tmdb.test/3", TimeoutSeconds: 1},
+		Jackett: config.JackettConfig{APIKey: "jackett-key", BaseURL: "https://jackett.test", Timeout: 1},
+		Torbox:  config.TorboxConfig{APIKey: "torbox-key", BaseURL: "https://torbox.test/v1/api", Timeout: 1, CachedOnly: true},
+		Filter: config.FilterConfig{
+			MaxResults: 1, MinPerEpisodeMB: 50, MaxPerEpisodeMB: 20000,
+			DefaultEpisodeCount: 10, AllowSeasonPacks: true, RequireTitleMatch: true,
+		},
+	}
+}
+
+func testHandler(t *testing.T, cfg config.Config, upstream fixtureTransport) http.Handler {
+	t.Helper()
+	handler, err := newHandler(cfg, &http.Client{Transport: upstream}, nil, log.Default())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return handler
+}
+
+func TestClientConfigurationRequired(t *testing.T) {
+	cfg := testConfig()
+	if _, err := newHandler(cfg, &http.Client{}, nil, nil); err == nil || !strings.Contains(err.Error(), "logger") {
+		t.Fatalf("expected missing logger error, got %v", err)
+	}
+	for _, tc := range []struct {
+		name    string
+		timeout *int
+	}{
+		{"Jackett", &cfg.Jackett.Timeout},
+		{"TMDB", &cfg.TMDB.TimeoutSeconds},
+		{"TorBox", &cfg.Torbox.Timeout},
+	} {
+		before := *tc.timeout
+		*tc.timeout = 0
+		_, err := newHandler(cfg, &http.Client{}, nil, log.Default())
+		*tc.timeout = before
+		if err == nil || !strings.Contains(err.Error(), tc.name+" timeout") {
+			t.Errorf("expected missing %s timeout error, got %v", tc.name, err)
+		}
+	}
+}
+
+func get(t *testing.T, h http.Handler, url string, status int) *httptest.ResponseRecorder {
+	t.Helper()
+	req := httptest.NewRequest("GET", url, nil)
+	req.Header.Set("X-Forwarded-Proto", "https")
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, req)
+	if w.Code != status {
+		t.Fatalf("GET %s: got %d %s, want %d", url, w.Code, w.Body, status)
+	}
+	return w
+}
+
+func item(title, hash string) string {
+	return fmt.Sprintf(`<item><title>%s</title><size>8589934592</size><torznab:attr name="infohash" value="%s"/></item>`, title, hash)
+}
+
+func rss(items string) string {
+	return `<rss xmlns:torznab="http://torznab.com/schemas/2015/feed"><channel>` + items + "</channel></rss>"
+}
+
+func TestSeriesSearchAndPlayback(t *testing.T) {
+	cfg := testConfig()
+	creates, checks := 0, 0
+	h := testHandler(t, cfg, func(r *http.Request) (int, string) {
+		q := r.URL.Query()
+		switch r.URL.Path {
+		case "/3/find/tt0903747":
+			return 200, `{"tv_results":[{"name":"Breaking Bad"}]}`
+		case "/api/v2.0/indexers/all/results/torznab":
+			if q.Get("t") != "tvsearch" || q.Get("season") != "5" || q.Get("q") != "Breaking Bad" || q.Get("apikey") != "jackett-key" {
+				t.Errorf("Jackett query: %v", q)
+			}
+			if q.Get("ep") == "16" {
+				return 200, rss(item("Breaking.Bad.S05E16.2160p", uncachedHash) + item("Wrong.Show.S05E16.1080p", cachedHash))
+			}
+			return 200, rss(item("Breaking.Bad.S05.1080p", cachedHash) + item("Breaking.Bad.S05.2160p", wrongPackHash))
+		case "/v1/api/torrents/checkcached":
+			checks++
+			if q.Get("list_files") != "true" || q.Get("hash") != uncachedHash+","+wrongPackHash+","+cachedHash || r.Header.Get("Authorization") != "Bearer torbox-key" {
+				t.Errorf("unexpected cache request: %v", q)
+			}
+			return 200, `{"success":true,"data":[
+				{"hash":"` + strings.ToUpper(cachedHash) + `","files":[{"id":35,"name":"Season 5/S05E16.mkv"}]},
+				{"hash":"` + wrongPackHash + `","files":[{"name":"Season 5/S05E01.mkv"}]}]}`
+		case "/v1/api/torrents/createtorrent":
+			creates++
+			if r.Method != "POST" || r.FormValue("magnet") != "magnet:?xt=urn:btih:"+cachedHash || r.FormValue("add_only_if_cached") != "true" {
+				t.Errorf("bad create request: %v", r.Form)
+			}
+			if creates > 1 {
+				return 400, `{"success":false,"error":"DUPLICATE_ITEM"}`
+			}
+			return 200, `{"success":true,"data":{"torrent_id":7}}`
+		case "/v1/api/torrents/mylist":
+			return 200, `{"success":true,"data":[{"id":7,"hash":"` + cachedHash + `"}]}`
+		case "/v1/api/torrents/myitem":
+			if q.Get("id") != "7" {
+				t.Errorf("wrong torrent: %v", q)
+			}
+			return 200, `{"success":true,"data":{"id":7,"download_present":true,"files":[
+				{"id":1,"name":"S05E01.mp4","size":4000},
+				{"id":0,"name":"Season 5/S05E16.mkv","size":2000}]}}`
+		case "/v1/api/torrents/requestdl":
+			if q.Get("token") != "torbox-key" || q.Get("file_id") != "0" || q.Get("torrent_id") != "7" || q.Get("redirect") != "false" {
+				t.Errorf("wrong file: %v", q)
+			}
+			return 200, `{"success":true,"data":"https://cdn.test/episode.mkv"}`
+		default:
+			t.Errorf("unexpected request %s", r.URL)
+			return 500, ""
+		}
+	})
+	w := get(t, h, "http://addon.test/stream/series/tt0903747:05:16.json", 200)
+	if creates != 0 || checks != 1 {
+		t.Fatalf("search made %d create and %d cache calls", creates, checks)
+	}
+	for _, secret := range []string{"-key", "magnet:", cachedHash, "infoHash"} {
+		if strings.Contains(w.Body.String(), secret) {
+			t.Fatalf("exposed %s in stream response", secret)
+		}
+	}
+	var res struct {
+		Streams []struct{ URL, Name, Title string }
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &res); err != nil || len(res.Streams) != 1 {
+		t.Fatalf("unexpected results %s, %v", w.Body, err)
+	}
+	s := res.Streams[0]
+	if !strings.HasPrefix(s.URL, "https://addon.test/torbox/stream/") || s.Title != "Breaking.Bad.S05.1080p" || s.Name != "TorBox [cached] 1080p" {
+		t.Fatalf("bad stream: %+v", s)
+	}
+	// Replay must also work when TorBox reports an existing torrent.
+	for range 2 {
+		w = get(t, h, s.URL+"?cached=0&episode=1", 307)
+		if w.Header().Get("Location") != "https://cdn.test/episode.mkv" {
+			t.Fatalf("unexpected redirect: %v", w.Header())
+		}
+	}
+}
+
+func TestUncachedMovie(t *testing.T) {
+	cfg := testConfig()
+	cfg.Torbox.CachedOnly = false
+	h := testHandler(t, cfg, func(r *http.Request) (int, string) {
+		switch r.URL.Path {
+		case "/3/find/tt0133093":
+			return 200, `{"movie_results":[{"title":"The Matrix"}]}`
+		case "/api/v2.0/indexers/all/results/torznab":
+			if r.URL.Query().Get("t") != "movie" {
+				t.Error("expected movie search")
+			}
+			return 200, rss(item("The.Matrix.1999.1080p", uncachedHash))
+		case "/v1/api/torrents/checkcached":
+			return 200, `{"success":true,"data":[]}`
+		case "/v1/api/torrents/createtorrent":
+			if r.FormValue("add_only_if_cached") != "" {
+				t.Error("uncached add blocked")
+			}
+			return 200, `{"success":true,"data":{"torrent_id":2}}`
+		case "/v1/api/torrents/myitem":
+			return 200, `{"success":true,"data":{"id":2,"download_present":false}}`
+		default:
+			t.Errorf("unexpected request %s", r.URL)
+			return 500, ""
+		}
+	})
+	w := get(t, h, "http://addon.test/stream/movie/tt0133093.json", 200)
+	var res struct{ Streams []struct{ URL, Name string } }
+	if err := json.Unmarshal(w.Body.Bytes(), &res); err != nil || len(res.Streams) != 1 || !strings.Contains(res.Streams[0].Name, "[add]") {
+		t.Fatalf("unexpected movie results: %s, %v", w.Body, err)
+	}
+	get(t, h, res.Streams[0].URL, 503)
+}
