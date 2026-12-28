@@ -5,7 +5,7 @@ info:
 
 http:
   method: GET
-  url: ""
+  url: localhost:8080/stream/series/tt0386676:05:16.json
   auth: inherit
 
 settings:
