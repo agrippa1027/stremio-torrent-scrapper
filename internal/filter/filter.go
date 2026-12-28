@@ -39,13 +39,18 @@ func Apply(results []jackett.Torrent, query jackett.SearchQuery, cfg config.Filt
 	title := release.NormalizeTitle(query.Title)
 	seen := make(map[string]int)
 	candidates := make([]Candidate, 0, len(results))
+
 	for _, r := range results {
 		r.InfoHash, r.Magnet = normalizeMagnet(r.InfoHash, r.Magnet)
-		if r.InfoHash == "" || r.Size == 0 || r.Seeds < cfg.MinSeeders ||
+		if r.InfoHash == "" ||
+			r.Size == 0 ||
+			r.Seeds < cfg.MinSeeders ||
 			!validCategory(r.Categories, query.Type, cfg.AllowAdult) ||
-			release.IsArchive(r.Title) || release.IsSampleFile(r.Title) {
+			release.IsArchive(r.Title) ||
+			release.IsSampleFile(r.Title) {
 			continue
 		}
+
 		if i, ok := seen[r.InfoHash]; ok && candidates[i].Result.Seeds >= r.Seeds {
 			continue
 		}
@@ -55,20 +60,24 @@ func Apply(results []jackett.Torrent, query jackett.SearchQuery, cfg config.Filt
 			resolutions[info.Resolution] < resolutions[cfg.MinResolution] {
 			continue
 		}
+
 		extra := extraQuality.FindString(r.Title)
 		if !cfg.AllowTrashQuality && slices.ContainsFunc(cfg.TrashQualities, func(q string) bool {
 			return q != "" && (strings.EqualFold(q, info.Quality) || strings.EqualFold(q, extra))
 		}) {
 			continue
 		}
+
 		kind := classify(info, query)
 		if kind == KindReject || (kind == KindSeasonPack && !cfg.AllowSeasonPacks) ||
 			(kind == KindSeriesPack && !cfg.AllowSeriesPacks) {
 			continue
 		}
+
 		if !validSize(r, info, kind, cfg) {
 			continue
 		}
+
 		c := Candidate{Result: r, Info: info, Kind: kind}
 		c.Score = score(c)
 		if i, ok := seen[r.InfoHash]; ok {
@@ -78,6 +87,7 @@ func Apply(results []jackett.Torrent, query jackett.SearchQuery, cfg config.Filt
 			candidates = append(candidates, c)
 		}
 	}
+
 	slices.SortStableFunc(candidates, func(a, b Candidate) int { return cmp.Compare(b.Score, a.Score) })
 	return candidates
 }
