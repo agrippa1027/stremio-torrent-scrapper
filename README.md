@@ -1,68 +1,158 @@
 # Scrapper
 
-Scrapper is a Go Stremio addon for movies and series. It resolves IMDb IDs with TMDB, searches configured Jackett indexers, and checks which releases TorBox can play.
+Scrapper is a self-hosted Stremio add-on written in Go. It searches your Jackett indexers for movies and TV episodes, ranks matching releases, and plays the selected file through TorBox.
 
-## Run locally
+Scrapper can pick the requested episode from a season or series pack. In this [example](internal/stremio/format_test.go), Stremio shows the episode’s size of 295 MiB even though the full pack is 49 GiB.
 
-Use Go 1.26 or newer. For a fresh checkout, run these commands from the repository root.
+```text
+1080p Blu-ray · AV1 · 295 MiB
+Black Clover S01E94 — BlackRabbit
+MKV · Opus 2.0 · Dual audio
+TorBox cached · 52BT · 1 seed
+```
+
+The example configuration shows only **TorBox cached** results. Searching leaves your TorBox account unchanged. Opening a stream adds or reuses the torrent and redirects the player to the selected file.
+
+## Quick start
+
+You’ll need Go 1.26 or later, Docker Compose, a TMDB API read access token, and a TorBox API key. This guide assumes Stremio and Scrapper run on the same machine.
+
+> [!IMPORTANT]
+> Scrapper listens on all network interfaces and shares one TorBox account across all clients. Keep the add-on and the ports published by Compose on a trusted network.
+
+### 1. Start the supporting services
 
 ```sh
+git clone https://github.com/agrippa1027/stremio-torrent-scrapper.git
+cd stremio-torrent-scrapper
 cp -n config.example.yml config.yml
 cp -n .env.example .env
 docker compose up -d
 ```
 
-1. Configure indexers in [Jackett](http://localhost:9117) and put its API key in `JACKETT_API_KEY`.
-2. Set `TMDB_API_KEY` to your TMDB API **read access token** and `TORBOX_API_KEY` to your TorBox key.
-3. Run `go run ./cmd/addon`. Install the addon in Stremio using `http://localhost:8080/manifest.json` on the same machine.
+[Docker Compose](docker-compose.yml) starts Jackett, FlareSolverr, and Redis. You’ll start the Go add-on separately in step 3.
 
-The addon listens on all interfaces and uses one TorBox account. Keep it on a trusted network. When using a reverse proxy, preserve the request host and set `X-Forwarded-Proto` to the external scheme.
+### 2. Configure Jackett and add your credentials
 
-## Configuration
+Open the [Jackett dashboard](http://localhost:9117), add at least one indexer, and test it. Fill in the three blank API settings in `.env`.
 
-At startup the addon reads `config.yml` and an optional `.env` from the working directory. Missing required settings, unknown YAML keys and invalid values stop startup before the server listens. Use [config.example.yml](config.example.yml) and [.env.example](.env.example) as templates.
+| Setting | Value |
+| --- | --- |
+| `JACKETT_API_KEY` | API key from the Jackett dashboard |
+| `TMDB_API_KEY` | TMDB **API Read Access Token** used for bearer authentication |
+| `TORBOX_API_KEY` | API key for the TorBox account you want to use for playback |
 
-- Set `JACKETT_API_KEY`, `TMDB_API_KEY`, `TORBOX_API_KEY` and `LOG_LEVEL` in the environment or `.env`. Log levels are `debug`, `info`, `warn`, `error` and `fatal`. Exported variables take precedence, even when empty.
-- Specify the listening port with `PORT` or `server.port` in YAML. `PORT` takes precedence.
-- Provide the manifest ID, name, version, resources, types and catalogs. Use `manifest.types` (plural) with `movie`, `series` or both. Use `catalogs: []` for no catalogs. The description and logo are optional.
-- Set a `baseurl` and a positive `timeout` in seconds for each of Jackett, TMDB and TorBox. Specify `torbox.cachedonly` and every `filter` setting, including `trashqualities`. Write `false`, `0` or `""` explicitly where applicable.
-- Omit the entire `redis` section to disable caching of TMDB titles, Jackett results and TorBox torrent IDs. If enabled, specify `host`, `port` and `db`, including `db: 0` for database zero. Keep credentials in `REDIS_USERNAME` and `REDIS_PASSWORD` in the environment or `.env`. Leave the username blank for password-only authentication.
+### 3. Run Scrapper and install it in Stremio
 
-## Search and playback
+From the repository root, run the following command and leave it running.
 
 ```sh
-curl http://localhost:8080/manifest.json
-curl http://localhost:8080/stream/movie/tt0133093.json
-curl http://localhost:8080/stream/series/tt0386676:05:16.json
+go run ./cmd/addon
 ```
 
-The addon discovers configured indexers from Jackett once a minute and queries them individually in parallel. `jackett.timeout` sets one deadline for discovery and all Jackett lookups, including season packs. The example uses 8 seconds. When a source times out, the addon keeps results from the others. TMDB and TorBox have separate timeouts.
+Open [the manifest](http://localhost:8080/manifest.json) in a browser. You should see JSON with the name `Scrapper`. Use the same URL to install the add-on in Stremio.
 
-After two consecutive failed lookups, the addon skips live requests to that indexer for two minutes. Episode and season lookups count separately. Cached results remain available during the pause. Set `LOG_LEVEL=debug` to see each indexer's timing and outcome.
+```text
+http://localhost:8080/manifest.json
+```
 
-Redis stores TMDB titles for 24 hours. The Jackett cache uses one Redis hash per lookup and assumes a single Jackett instance per Redis database. Each indexer's successful, nonempty results expire independently after 30 minutes. This uses [HSETEX](https://redis.io/docs/latest/commands/hsetex/) on Redis 8 or newer. If Redis is unavailable, searches go directly to the upstream services.
+Open a movie or episode in your existing Stremio catalog to see matching streams.
 
-| Lookup | Example Redis key |
+If Stremio runs on another device, replace `localhost:8080` with an address it can reach. Behind a reverse proxy, preserve the external `Host` and set `X-Forwarded-Proto` to the external scheme. Scrapper uses both to build playback URLs.
+
+## Configure search and playback
+
+Scrapper reads `config.yml` and an optional `.env` from the working directory at startup. Restart it after editing either file. Exported environment variables take precedence over `.env`, even when empty.
+
+The table shows common settings from [config.example.yml](config.example.yml). For example, to show only HD releases or better, set `minresolution: "720p"` under `filter` in `config.yml`.
+
+| Setting | Example value | Effect |
+| --- | --- | --- |
+| `torbox.cachedonly` | `true` | Set to `false` to include **Add to TorBox** results. These may need time to download after selection. |
+| `filter.maxresults` | `30` | Limits streams after filtering and TorBox checks. |
+| `filter.minresolution` | `""` | Allows any resolution. Set a minimum of `480p`, `720p`, `1080p`, or `2160p`. |
+| `filter.minseeders` | `0` | Excludes releases below the specified seed count. |
+| `filter.allowseasonpacks` and `filter.allowseriespacks` | `true` for both | Disable both to skip the broader season search. |
+| `filter.minperepisodemb` and `filter.maxperepisodemb` | `50` and `20000` | Set the allowed size range in MiB per episode. Movies are exempt. |
+| `jackett.timeout` | `8` | Sets one deadline in seconds for indexer discovery and all parallel lookups. |
+
+<details>
+<summary>Startup validation and environment settings</summary>
+
+Start with [config.example.yml](config.example.yml) and [.env.example](.env.example). Scrapper rejects unknown YAML keys, missing required values, and invalid settings before it starts listening.
+
+- Set `PORT` in the environment or `.env` (the example uses `8080`), or set `server.port` in YAML. `PORT` takes precedence.
+- Set `LOG_LEVEL` to `debug`, `info`, `warn`, `error`, or `fatal`.
+- The manifest requires `id`, `name`, `version`, `resources` including `stream`, `types` containing `movie`, `series`, or both, and `catalogs` (use `[]` for none). The description and logo are optional.
+- Set an absolute `baseurl` and a positive `timeout` in seconds for each of Jackett, TMDB, and TorBox. Keep `torbox.cachedonly` and all `filter` fields, including `trashqualities`. Write `false`, `0`, and `""` explicitly where applicable.
+
+</details>
+
+<details>
+<summary>How Scrapper ranks releases and picks an episode</summary>
+
+1. TMDB resolves the IMDb ID to a title. Scrapper caches Jackett’s indexer list for one minute and searches each configured indexer in parallel. With packs enabled, it looks up both the episode and the season.
+2. Scrapper checks the info hash or magnet, size, seed count, and category. It excludes archives and samples, then applies the title, quality, resolution, episode, and pack filters. For each normalized hash, it keeps the valid copy with the most seeders.
+3. For episode ranges, Scrapper divides the release size by the number of parsed episodes. For other packs it uses the file count, capped at 60, or `filter.defaultepisodecount` per season when the file count is missing.
+4. Resolution, source, codec, HDR, proper or repack tags, seeders, and freeleech affect ranking. An explicit episode match adds 50 points and a season pack adds 25. Scrapper checks TorBox in rank order, up to 100 hashes per batch, until it fills the result limit or runs out of candidates.
+5. When TorBox lists files, Scrapper skips samples and extras and picks the largest matching video. Explicit season and episode markers take priority. For season one, a pack can match a unique file such as `Black Clover - 094.mkv` if another numbered video shares the normalized title. A single-episode release can use a lone unnumbered video.
+
+When the episode size is unknown, the stream description labels the pack and shows its total size. Media and language details come from release and file names.
+
+If TorBox supplies a matching file ID during search, Scrapper uses it to request the download link directly at playback. Otherwise, it fetches the torrent details and selects the file then.
+
+</details>
+
+<details>
+<summary>Optional Redis caching</summary>
+
+Remove the entire `redis` section to disable Redis caching. To enable it, specify `host`, `port`, and `db` (including `db: 0` for database zero). If authentication is required, set `REDIS_PASSWORD` and optionally `REDIS_USERNAME` in the environment or `.env`.
+
+| Cached data | Lifetime | Example key |
+| --- | --- | --- |
+| TMDB title | 24 hours | `tt0133093` |
+| Jackett movie results | 30 minutes per indexer | `jackett:tt0133093` |
+| Jackett season results shared across episodes | 30 minutes per indexer | `jackett:tt0386676:5` |
+| Jackett episode results | 30 minutes per indexer | `jackett:tt0386676:5:16` |
+| TorBox torrent ID | 24 hours | `torbox:<account_fingerprint>:<info_hash>` |
+
+Jackett caching requires Redis 8 or later for [HSETEX](https://redis.io/docs/latest/commands/hsetex/). Use one Jackett instance per Redis database. Only successful, nonempty results are cached. To check the remaining lifetime in seconds, run `HTTL jackett:tt0386676:5:16 FIELDS 1 <indexer_id>` in the Redis CLI.
+
+Scrapper checks TorBox availability even on a Jackett cache hit. Episodes in the same pack reuse a torrent ID and get separate file links. If TorBox reports that the torrent has left the account, Scrapper refreshes the ID once. If Redis is unavailable, Scrapper queries the upstream services directly.
+
+</details>
+
+## Troubleshooting
+
+To test search without starting playback, run either request in a second terminal. Series IDs use the format `IMDb ID:season:episode`.
+
+```sh
+curl -fsS http://localhost:8080/stream/movie/tt0133093.json
+curl -fsS http://localhost:8080/stream/series/tt0386676:5:16.json
+```
+
+| Symptom | What to check |
 | --- | --- |
-| Movie | `jackett:tt0133093` |
-| Season shared across episodes | `jackett:tt0386676:5` |
-| Episode | `jackett:tt0386676:5:16` |
+| `{"streams":[]}` | TMDB may have no title, or no release passed the filters and TorBox checks. Test the title in Jackett, then inspect the debug logs below. |
+| Some indexers are missing | Scrapper keeps results from other indexers when one times out. Two consecutive failures pause live lookups for that indexer for two minutes. Episode and season requests count separately. Cached results remain available. |
+| Playback returns `404` | Search again. Scrapper keeps up to 4,096 playback links in memory for six hours, and a restart clears them. A fresh link can also return `404` if no video matches. |
+| Playback returns `503` with `Retry-After: 30` | TorBox is still downloading the torrent. Retry after 30 seconds. |
+| Search or playback returns `502` | Check the add-on logs for the failing service, then verify its URL and credentials. |
 
-Use `HTTL jackett:tt0386676:5:16 FIELDS 1 <indexer_id>` to check an indexer's remaining lifetime in seconds.
+<details>
+<summary>Trace a search with LOG_LEVEL=debug</summary>
 
-### Reading a search at debug level
+Set `LOG_LEVEL=debug`, restart Scrapper, and repeat the search. Follow the lines with the same IMDb ID, season, and episode.
 
-Set `LOG_LEVEL=debug` and restart the addon. Follow the lines with the same IMDb ID, season and episode. For example, run `curl -s http://localhost:8080/stream/series/tt7441658:1:94.json | jq '.streams | length'` and look for these summaries in the addon terminal.
-
-| Log message | How to read it |
+| Log message | What to look for |
 | --- | --- |
-| `Jackett results merged` | `lookups` includes failures and requests that never started before the deadline (`skipped_deadline`). For series, `episode_results` and `season_results` add up to the raw row count. A season search also returns individual episodes. |
-| `filtered Jackett results` | `results = candidates + rejected`. Each rejected row has one reason, the first failed check. Only nonzero reasons appear. A duplicate counts once even if a better copy replaces an earlier row. |
-| `TorBox cache batch checked` | Up to 100 hashes are checked at a time. `cached` counts cache hits. `accepted` counts streams kept from that batch. |
-| `stream selection` | `candidates = uncached_rejected + no_matching_video + skipped_after_limit + streams`. The subset `file_check_deferred` had no file list and needs file selection at playback. |
-| `search finished` | Final stream count and total request time. |
+| `Jackett results merged` | `lookups` includes failures and requests that missed the deadline (`skipped_deadline`). Season searches can also return individual episodes. |
+| `filtered Jackett results` | Each rejected row has one reason, the first check it failed. A duplicate counts once even if it replaces an earlier row. |
+| `TorBox cache batch checked` | Compare `cached` with `accepted`. A cached pack may lack the requested episode. |
+| `stream selection` | Compare `uncached_rejected`, `no_matching_video`, and `skipped_after_limit`. The `file_check_deferred` count covers returned streams that need file selection at playback. |
+| `search finished` | Final stream count and total search time. |
 
-For example, a replay of 117 rows for Black Clover S01E94 produced the following counts. Live counts depend on which indexers respond before the deadline and what TorBox has cached.
+In this example, 24 of 117 results passed the filters. TorBox had 13 cached releases, five of which lacked a matching video. Stremio received eight streams.
 
 ```text
 filtered Jackett results results=117 candidates=24 rejected=93 invalid_hash=42 title_mismatch=2 wrong_category=25 wrong_episode=24
@@ -70,26 +160,11 @@ TorBox cache batch checked checked=24 cached=13 accepted=8
 stream selection candidates=24 cached_only=true uncached_rejected=11 no_matching_video=5 limit=30 skipped_after_limit=0 streams=8 file_check_deferred=0
 ```
 
-### How streams qualify
+</details>
 
-1. Jackett searches by title. When packs are enabled, the broader season lookup finds releases that omit episode numbers. The addon needs a usable info hash from Jackett or a magnet to check TorBox. It skips missing sizes, insufficient seeders, disallowed categories, archives and samples.
-2. The release parser checks the title, minimum resolution, blocked quality tags, requested episode or permitted packs, and per-episode size. The highest-seeded valid copy of each normalized hash survives. Different packs can contain the same episode.
-3. Resolution, source, codec, HDR, proper or repack tags, seeders and freeleech contribute to a score. An explicit episode match gets 50 extra points and a season pack gets 25. The score determines check order. Only streams that pass the availability checks count toward `filter.maxresults`.
-4. TorBox availability is checked even on a Jackett cache hit. If TorBox lists files, the addon excludes samples and extras and picks the largest matching video. Explicit season and episode markers take priority. For season one only, a pack can also match a unique file like `Black Clover - 094.mkv` if another numbered video has the same normalized show title. A single-episode release with just one unnumbered video can use that file. No matches returns `{"streams":[]}`.
+## Development
 
-Per-episode limits use MiB and apply to series. An explicit episode range uses the number of parsed episodes. Other packs use the reported file count capped at 60 or, if unavailable, `filter.defaultepisodecount` per season. Accepted minimum resolutions are `480p`, `720p`, `1080p`, `2160p`, and an empty string for no minimum.
-
-### Stremio and playback
-
-Stream rows use plain text. The heading shows the resolution, source, codec and size when available. For packs, the heading uses the selected video's size. If that size is unknown, the description identifies the pack and its total size instead. The remaining lines show the title, episode or year, release group, media details and languages. The final line shows TorBox availability, the indexer and its reported seed count. Technical and language details come from release and file names.
-
-Set `torbox.cachedonly` to `true` to show only cached results or `false` to include uncached results marked `Add to TorBox`. Opening a playback URL creates or reuses the selected torrent in your account. If search found a matching TorBox file ID, playback requests the download link directly with that ID. Otherwise, playback fetches the torrent details and selects the file. This lookup returns HTTP 503 with a retry delay for an unfinished download or HTTP 404 for a missing episode.
-
-Redis stores the TorBox torrent ID for 24 hours under `torbox:<account_fingerprint>:<info_hash>`. Episodes in the same pack reuse that ID and request separate links for their own files. If TorBox reports that the torrent is missing from the account, playback refreshes the ID once.
-
-Playback links point back to the addon. The process keeps up to 4,096 links for six hours. Repeat the search after a restart or if a link expires.
-
-## Verify
+The default tests use in-process fixtures and require no live services or API keys.
 
 ```sh
 go build ./...
@@ -97,7 +172,7 @@ go vet ./...
 go test -race ./...
 ```
 
-The default tests use in-process fixtures. To run the optional live TMDB test with your token, use `go test -tags integration -count=1 ./internal/tmdb`.
+To run the optional live TMDB test, set `TMDB_API_KEY` and run `go test -tags integration -count=1 ./internal/tmdb`.
 
 ## Roadmap
 
