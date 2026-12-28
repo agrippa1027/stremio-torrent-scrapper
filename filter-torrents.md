@@ -1,5 +1,7 @@
 # Filtering Jackett results for series (Torbox streaming)
 
+> Historical design notes. The current implementation is in [release](internal/release), [filter](internal/filter), [stream](internal/stream) and [torbox](internal/torbox). See the [README](README.md) for current setup and playback behavior. The file names and deferred work below describe the earlier refactor.
+
 ## Context
 
 Jackett returns a lot of junk for series searches: wrong shows (title search is fuzzy), CAM/TS

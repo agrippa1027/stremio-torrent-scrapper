@@ -8,27 +8,27 @@ const (
 )
 
 type Torrent struct {
-	Title    string
-	InfoHash string
-	Magnet   string
-	Size     uint64
-	Tracker  string
-	Files    uint
-	Seeds    int
-	Source   string
-
-	TMDBTitle string
+	Title      string
+	InfoHash   string
+	Magnet     string
+	Size       uint64
+	Tracker    string
+	Files      uint
+	Seeds      uint
+	Categories []uint
+	Freeleech  bool
 }
 
 type SearchQuery struct {
-	Type      QType
-	TMDBTitle string
-	ID        string
-	Season    int
-	Episode   int
+	Type         QType
+	Title        string
+	Season       int
+	Episode      int
+	IncludePacks bool
 }
 
 type Options struct {
 	BaseURL string
 	APIKey  string
+	Timeout int
 }

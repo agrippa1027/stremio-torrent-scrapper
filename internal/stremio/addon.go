@@ -1,41 +1,50 @@
-// Package stremio implements stremio addon logic.
-// contains logic for handling stremio requests and interacting with external services.
+// Package stremio serves the HTTP API consumed by Stremio.
 package stremio
 
 import (
-	"fmt"
+	"context"
 	"net/http"
 
-	"scrapper/internal/stream"
-
 	"charm.land/log/v2"
+
+	"scrapper/config"
+	"scrapper/internal/stream"
+	"scrapper/internal/torbox"
 )
 
+type Service interface {
+	Search(context.Context, stream.SearchQuery) ([]stream.Result, error)
+	Resolve(context.Context, torbox.Playback) (string, error)
+}
+
 type Addon struct {
-	manifest      Manifest
-	searchService *stream.StreamService
-	logger        *log.Logger
+	manifest config.ManifestConfig
+	service  Service
+	logger   *log.Logger
+	links    playbackLinks
 }
 
-func New(
-	manifest Manifest,
-	searchService *stream.StreamService,
-	logger *log.Logger,
-) (*Addon, error) {
-	var err error
-
-	if err != nil {
-		return nil, fmt.Errorf("failed to create search service: %w", err)
-	}
-
-	return &Addon{
-		manifest:      manifest,
-		searchService: searchService,
-		logger:        logger,
-	}, nil
+func New(manifest config.ManifestConfig, service Service, logger *log.Logger) *Addon {
+	return &Addon{manifest: manifest, service: service, logger: logger}
 }
 
-func (a *Addon) Register(mux *http.ServeMux) {
-	mux.HandleFunc("GET /manifest.json", a.manifestHandler)
+func (a *Addon) Handler() http.Handler {
+	mux := http.NewServeMux()
+
+	mux.HandleFunc("GET /manifest.json", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, a.manifest)
+	})
 	mux.HandleFunc("GET /stream/{type}/{id}", a.streamHandler)
+	mux.HandleFunc("GET /torbox/stream/{token}", a.playbackHandler)
+
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Access-Control-Allow-Origin", "*")
+		w.Header().Set("Access-Control-Allow-Methods", "GET, HEAD, OPTIONS")
+		w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Range")
+		if r.Method == http.MethodOptions {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		mux.ServeHTTP(w, r)
+	})
 }

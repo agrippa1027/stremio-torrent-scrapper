@@ -1,12 +1,60 @@
-# Scarpper
+# Scrapper
 
-## Fix-ish
+Scrapper is a Go Stremio addon for movies and series. It resolves IMDb IDs with TMDB, searches configured Jackett indexers, and checks which releases TorBox can play.
 
-- Have ENV and config file
+## Run locally
 
+Use Go 1.26 or newer. For a fresh checkout, run these commands from the repository root.
 
-## TODO
+```sh
+cp -n config.example.yml config.yml
+cp -n .env.example .env
+docker compose up -d
+```
 
-- [ ] Inetegrate Trakt
+1. Configure indexers in [Jackett](http://localhost:9117) and put its API key in `JACKETT_API_KEY`.
+2. Set `TMDB_API_KEY` to your TMDB API **read access token** and `TORBOX_API_KEY` to your TorBox key.
+3. Run `go run ./cmd/addon`. Install the addon in Stremio using `http://localhost:8080/manifest.json` on the same machine.
 
-- [ ] Extend this to complete stremio replacement
+The addon listens on all interfaces and uses one TorBox account. Keep it on a trusted network. When using a reverse proxy, preserve the request host and set `X-Forwarded-Proto` to the external scheme.
+
+## Configuration
+
+At startup the addon reads `config.yml` and an optional `.env` from the working directory. Missing required settings, unknown YAML keys and invalid values stop startup before the server listens. Use [config.example.yml](config.example.yml) and [.env.example](.env.example) as templates.
+
+- Set `JACKETT_API_KEY`, `TMDB_API_KEY`, `TORBOX_API_KEY` and `LOG_LEVEL` in the environment or `.env`. Log levels are `debug`, `info`, `warn`, `error` and `fatal`. Exported variables take precedence, even when empty.
+- Specify the listening port with `PORT` or `server.port` in YAML. `PORT` takes precedence.
+- Provide the manifest ID, name, version, resources, types and catalogs. Use `manifest.types` (plural) with `movie`, `series` or both. Use `catalogs: []` for no catalogs. The description and logo are optional.
+- Set a `baseurl` and a positive `timeout` in seconds for each of Jackett, TMDB and TorBox. Specify `torbox.cachedonly` and every `filter` setting, including `trashqualities`. Write `false`, `0` or `""` explicitly where applicable.
+- Omit the entire `redis` section to disable the title cache. If enabled, specify `host`, `port` and `db`, including `db: 0` for database zero. Keep credentials in `REDIS_USERNAME` and `REDIS_PASSWORD` in the environment or `.env`. Leave the username blank for password-only authentication.
+
+## Search and playback
+
+```sh
+curl http://localhost:8080/manifest.json
+curl http://localhost:8080/stream/movie/tt0133093.json
+curl http://localhost:8080/stream/series/tt0386676:05:16.json
+```
+
+Search checks titles, categories, release quality, episode markers and sizes. It deduplicates by info hash, ranks releases, and checks cache availability in batches. The result limit applies after availability checks. A successful search without matches returns `{"streams":[]}`.
+
+Set `torbox.cachedonly` to `true` to show only cached results or `false` to include uncached results marked `[add]`. Opening a playback URL creates or reuses the selected torrent in your account. An unfinished download returns HTTP 503 with a retry delay. A pack without the requested episode returns HTTP 404.
+
+Playback links point back to the addon. The process keeps up to 4,096 links for six hours. Repeat the search after a restart or if a link expires. Redis caches successful TMDB lookups for 24 hours when enabled.
+
+Per-episode size limits use MiB and apply to series. When a pack has no file count, the filter estimates its size per episode using `filter.defaultepisodecount`. Accepted minimum resolutions are `480p`, `720p`, `1080p`, `2160p`, and an empty string for no minimum.
+
+## Verify
+
+```sh
+go build ./...
+go vet ./...
+go test -race ./...
+```
+
+The default tests use in-process fixtures. To run the optional live TMDB test with your token, use `go test -tags integration -count=1 ./internal/tmdb`.
+
+## Roadmap
+
+- Integrate Trakt.
+- Extend the project into a standalone Stremio replacement.

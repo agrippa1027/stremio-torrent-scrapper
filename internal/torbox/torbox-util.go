@@ -3,160 +3,82 @@ package torbox
 import (
 	"context"
 	"errors"
-	"regexp"
-	"strconv"
 	"strings"
+
+	"scrapper/internal/release"
 )
 
-func (c *Client) TorboxStreamURL(
-	ctx context.Context,
-	hash string,
-	title string,
-	cachedOnly bool,
-	season int,
-	episode int,
-	magnet string,
-) (string, error) {
-	created, err := c.CreateTorrent(ctx, magnet, cachedOnly)
-	if err != nil {
-		var apiErr APIError
-		if errors.As(err, &apiErr) && strings.EqualFold(apiErr.Code, "DUPLICATE_ITEM") {
-			existing, findErr := c.FindTorrentByHash(ctx, hash)
-			if findErr != nil {
-				return "", err
-			}
-			return c.requestTorboxLink(ctx, existing.ID, title, season, episode)
-		}
-		return "", err
-	}
+var (
+	ErrNotReady = errors.New("torrent is not ready")
+	ErrNoFile   = errors.New("no matching video file")
+)
 
-	return c.requestTorboxLink(ctx, created.TorrentID, title, season, episode)
+// Playback is created from a filtered search result and kept server-side.
+type Playback struct {
+	Hash          string
+	Magnet        string
+	CachedOnly    bool
+	Season        int
+	Episode       int
+	SingleEpisode bool
 }
 
-func (c *Client) requestTorboxLink(
-	ctx context.Context,
-	torrentID int,
-	title string,
-	season int,
-	episode int,
-) (string, error) {
-	torrent, err := c.GetTorrent(ctx, torrentID)
+func (c *Client) Resolve(ctx context.Context, p Playback) (string, error) {
+	ctx, cancel := context.WithTimeout(ctx, c.timeout)
+	defer cancel()
+
+	id, err := c.createTorrent(ctx, p.Magnet, p.CachedOnly)
+	var apiErr *APIError
+	if errors.As(err, &apiErr) && strings.EqualFold(apiErr.Code, "DUPLICATE_ITEM") {
+		id, err = c.findTorrentByHash(ctx, p.Hash)
+	}
+	if err != nil {
+		return "", err
+	}
+	torrent, err := c.getTorrent(ctx, id)
 	if err != nil {
 		return "", err
 	}
 	if !torrent.DownloadPresent {
-		return "", errors.New("torrent not ready; try again later")
+		return "", ErrNotReady
 	}
-
-	file, ok := selectEpisodeFile(torrent.Files, title, season, episode)
+	file, ok := p.SelectFile(torrent.Files)
 	if !ok {
-		return "", errors.New("no playable file")
+		return "", ErrNoFile
 	}
-
-	return c.RequestDownload(ctx, torrentID, file.ID)
+	return c.requestDownload(ctx, torrent.ID, file.ID)
 }
 
-func selectEpisodeFile(files []TorrentFile, title string, season int, episode int) (TorrentFile, bool) {
-	if season > 0 {
-		if match, ok := matchEpisodeFile(files, title, season, episode); ok {
-			return match, true
+// SelectFile is used both to screen cached packs and to resolve the actual
+// TorBox file ID on play. File ID zero is valid.
+func (p Playback) SelectFile(files []TorrentFile) (TorrentFile, bool) {
+	var best, single TorrentFile
+	var found, unmarked bool
+	videos := 0
+	for _, f := range files {
+		name := f.Name
+		if !release.IsVideoFile(name) {
+			name = f.ShortName
 		}
-	}
-
-	var best TorrentFile
-	for _, file := range files {
-		if !isVideoFile(file.ShortName) {
+		if !release.IsVideoFile(name) || release.IsSampleFile(f.Name) || release.IsSampleFile(f.ShortName) {
 			continue
 		}
-		if file.Size > best.Size {
-			best = file
+		videos++
+		if p.Episode > 0 {
+			info := release.ParseFile(name)
+			if !release.MatchesEpisode(info, p.Season, p.Episode) {
+				if info.Error() == nil && len(info.Seasons) == 0 && len(info.Episodes) == 0 {
+					single, unmarked = f, true
+				}
+				continue
+			}
+		}
+		if !found || f.Size > best.Size {
+			best, found = f, true
 		}
 	}
-	if best.ID == 0 {
-		return TorrentFile{}, false
+	if !found && p.SingleEpisode && videos == 1 && unmarked {
+		return single, true
 	}
-	return best, true
-}
-
-var episodePatterns = []*regexp.Regexp{
-	regexp.MustCompile(`(?i)s(\d{1,2})e(\d{1,2})`),
-	regexp.MustCompile(`(?i)(\d{1,2})x(\d{1,2})`),
-	regexp.MustCompile(`(?i)season[ ._-]?(\d{1,2}).*episode[ ._-]?(\d{1,2})`),
-}
-
-func matchEpisodeFile(files []TorrentFile, title string, season int, episode int) (TorrentFile, bool) {
-	query := strings.ToLower(title)
-	var best TorrentFile
-
-	for _, file := range files {
-		name := strings.ToLower(file.Name + " " + file.ShortName)
-		if !isVideoFile(file.ShortName) {
-			continue
-		}
-		fileSeason, fileEpisode, ok := parseEpisodeMarker(name)
-		if !ok || fileSeason != season || fileEpisode != episode {
-			continue
-		}
-		if query != "" && !strings.Contains(name, query) {
-			continue
-		}
-		if file.Size > best.Size {
-			best = file
-		}
-	}
-
-	if best.ID == 0 {
-		return TorrentFile{}, false
-	}
-
-	return best, true
-}
-
-func parseEpisodeMarker(name string) (int, int, bool) {
-	for _, re := range episodePatterns {
-		matches := re.FindStringSubmatch(name)
-		if len(matches) != 3 {
-			continue
-		}
-		season, err := strconv.Atoi(matches[1])
-		if err != nil {
-			continue
-		}
-		episode, err := strconv.Atoi(matches[2])
-		if err != nil {
-			continue
-		}
-		return season, episode, true
-	}
-	return 0, 0, false
-}
-
-func isVideoFile(name string) bool {
-	name = strings.ToLower(name)
-	return strings.HasSuffix(name, ".mkv") ||
-		strings.HasSuffix(name, ".mp4") ||
-		strings.HasSuffix(name, ".avi") ||
-		strings.HasSuffix(name, ".mov")
-}
-
-func parseBool(raw string, fallback bool) bool {
-	if raw == "" {
-		return fallback
-	}
-	value, err := strconv.ParseBool(raw)
-	if err == nil {
-		return value
-	}
-	return fallback
-}
-
-func parseInt(raw string) int {
-	if raw == "" {
-		return 0
-	}
-	value, err := strconv.Atoi(raw)
-	if err != nil {
-		return 0
-	}
-	return value
+	return best, found
 }

@@ -1,0 +1,43 @@
+# Set PORT in the environment or .env, or specify server.port here.
+manifest:
+  id: com.scrapper
+  name: Scrapper
+  version: 0.1.0
+  description: Movie and series streams from TorBox
+  resources: [stream]
+  types: [movie, series]
+  catalogs: []
+
+jackett:
+  baseurl: http://localhost:9117
+  timeout: 30
+
+tmdb:
+  baseurl: https://api.themoviedb.org/3
+  timeout: 30
+
+# Omit this section to run without a title cache.
+# Set REDIS_USERNAME and REDIS_PASSWORD in the environment if needed.
+redis:
+  host: localhost
+  port: 6379
+  db: 0
+
+torbox:
+  baseurl: https://api.torbox.app/v1/api
+  cachedonly: true
+  timeout: 30
+
+filter:
+  maxresults: 30
+  minseeders: 0
+  minperepisodemb: 50
+  maxperepisodemb: 20000
+  defaultepisodecount: 10
+  allowseasonpacks: true
+  allowseriespacks: true
+  requiretitlematch: true
+  allowtrashquality: false
+  trashqualities: [cam, ts, telesync, telecine, hdcam, screener, scr, workprint, r5, hdtc, hdts, tc]
+  allowadult: false
+  minresolution: ""

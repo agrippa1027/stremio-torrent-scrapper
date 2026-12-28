@@ -1,68 +1,53 @@
 package stream
 
-// TODO:
-//
-// do we really need this spereate file for one method
-
 import (
 	"context"
 	"fmt"
-	"net/url"
+	"slices"
+
+	"scrapper/internal/filter"
+	"scrapper/internal/torbox"
 )
 
-func (s *StreamService) buildTorboxStreamLinks(
-	ctx context.Context,
-	results []Stream,
-	typ string,
-	season int,
-	episode int) []StremioStream {
-
-	streams := make([]StremioStream, 0, len(results))
-
-	for _, result := range results {
-		infoHash := result.InfoHash
-		if infoHash == "" {
-			s.logger.Warn("[Stream][buildTorboxStreamLinks] infoHash is empty, skipping",
-				"result", result,
-			)
-			continue
+// Check in rank order and stop as soon as we have enough usable results.
+// No torrents are added to the account during search.
+func (s *StreamService) available(ctx context.Context, candidates []filter.Candidate, q SearchQuery) ([]Result, error) {
+	const batchSize = 100
+	var results []Result
+	for batch := range slices.Chunk(candidates, batchSize) {
+		hashes := make([]string, len(batch))
+		for i, c := range batch {
+			hashes[i] = c.Result.InfoHash
 		}
-
-		cached, err := s.torbox.CheckCached(ctx, infoHash)
+		available, err := s.torbox.CheckCached(ctx, hashes, q.Episode > 0)
 		if err != nil {
-			s.logger.Warn("[Stream][buildTorboxStreamLinks] torbox checkcached failed",
-				"hash", infoHash,
-				"error", err,
-			)
-			continue
+			return nil, fmt.Errorf("check cache: %w", err)
 		}
-
-		label := "Torbox [add]"
-		link := fmt.Sprintf("%s/torbox/stream/%s?cached=0&title=%s",
-			s.torbox.BaseURL,
-			infoHash,
-			url.QueryEscape(result.Title),
-		)
-		if typ == "series" && season > 0 && episode > 0 {
-			link += fmt.Sprintf("&season=%d&episode=%d", season, episode)
-		}
-
-		if cached {
-			label = "Torbox [cached]"
-			directURL, err := s.torbox.TorboxStreamURL(ctx, infoHash, result.Title, true, season, episode, result.Magnet)
-			if err != nil {
-			} else {
-				link = directURL
+		for _, c := range batch {
+			files, cached := available[c.Result.InfoHash]
+			if !cached && s.cachedOnly {
+				continue
+			}
+			p := torbox.Playback{
+				Hash:          c.Result.InfoHash,
+				Magnet:        c.Result.Magnet,
+				CachedOnly:    cached,
+				Season:        q.Season,
+				Episode:       q.Episode,
+				SingleEpisode: c.Kind == filter.KindEpisode && len(c.Info.Episodes) == 1,
+			}
+			if len(files) > 0 {
+				if _, ok := p.SelectFile(files); !ok {
+					continue
+				}
+			}
+			results = append(results, Result{
+				Title: c.Result.Title, Resolution: c.Info.Resolution, Cached: cached, Playback: p,
+			})
+			if len(results) == s.filter.MaxResults {
+				return results, nil
 			}
 		}
-
-		streams = append(streams, StremioStream{
-			Title:        result.Title + " • " + label,
-			URL:          link,
-			InfoHash:     infoHash,
-			TorrentTitle: result.TorrentTitle,
-		})
 	}
-
-	return streams
+	return results, nil
 }
