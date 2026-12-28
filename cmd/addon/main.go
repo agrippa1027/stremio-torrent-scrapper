@@ -1,13 +1,13 @@
 package main
 
 import (
+	"fmt"
+	"net"
 	"net/http"
-	"os"
 	"strconv"
 	"time"
 
 	"charm.land/log/v2"
-	"github.com/joho/godotenv"
 	"github.com/redis/go-redis/v9"
 
 	"scrapper/config"
@@ -20,137 +20,87 @@ import (
 )
 
 func main() {
-	config, err := configLoad()
+	if err := run(); err != nil {
+		log.Fatal("addon", "error", err)
+	}
+}
+
+func run() error {
+	cfg, err := config.Load()
 	if err != nil {
-		log.Fatal("load config", "error", err)
-		return
+		return fmt.Errorf("cannot start addon with invalid configuration: %w", err)
 	}
 
-	port := os.Getenv("PORT")
+	logger := logging.Logger(cfg.Server.LogLevel)
 
-	// Passing down the logger to the addon
-	// this seems reasonable as the creation of the logger is handle by very top level
-	// and passed down to the addon
-	logger := logging.Logger(os.Getenv("LOG_LEVEL"))
-
-	httpClient := http.DefaultClient
-
-	manifest := stremio.NewManifest(stremio.ManifestOptions{
-		ID:          config.Manifest.ID,
-		Version:     config.Manifest.Version,
-		Name:        config.Manifest.Name,
-		Description: config.Manifest.Description,
-		Resources:   config.Manifest.Resources,
-		Types:       config.Manifest.Types,
-		Catalogs:    config.Manifest.Catalogs,
-		Logo:        config.Manifest.Logo,
-	})
-
-	logger.Info("[MAIN] Manifest loaded", "manifest", manifest)
-
-	redisClient := redis.NewClient(&redis.Options{
-		Addr: config.Redis.Host + ":" + strconv.Itoa(config.Redis.Port),
-		DB:   config.Redis.DB,
-	})
-
-	tmdbClient, err := tmdb.New(
-		tmdb.Options{
-			APIKey:         config.TMDB.APIKey,
-			BaseURL:        config.TMDB.BaseURL,
-			TimeoutSeconds: config.TMDB.TimeoutSeconds,
-		},
-		httpClient,
-		redisClient,
-		logger,
-	)
-	if err != nil {
-		logger.Fatal("create tmdb client", "error", err)
-		return
+	var cache tmdb.Cache
+	if cfg.Redis.Host != "" {
+		client := redis.NewClient(&redis.Options{
+			Addr:                  net.JoinHostPort(cfg.Redis.Host, strconv.Itoa(cfg.Redis.Port)),
+			DB:                    cfg.Redis.DB,
+			Username:              cfg.Redis.Username,
+			Password:              cfg.Redis.Password,
+			DialTimeout:           time.Second,
+			ReadTimeout:           time.Second,
+			WriteTimeout:          time.Second,
+			MaxRetries:            -1,
+			ContextTimeoutEnabled: true,
+		})
+		defer client.Close()
+		cache = client
 	}
 
-	jackettClient, err := jackett.New(
-		jackett.Options{
-			BaseURL: config.Jackett.BaseURL,
-			APIKey:  config.Jackett.APIKey,
-		},
-		httpClient,
-	)
+	handler, err := newHandler(cfg, &http.Client{}, cache, logger)
 	if err != nil {
-		logger.Fatal("create jackett client", "error", err)
-		return
+		return err
 	}
 
-	torboxClient, err := torbox.New(
-		&torbox.Options{
-			APIKey:    config.Torbox.APIKey,
-			BaseURL:   config.Torbox.BaseURL,
-			CacheOnly: config.Torbox.CachedOnly,
-			Timeout:   config.Torbox.Timeout,
-		},
-		httpClient,
-		logger,
-	)
-	if err != nil {
-		logger.Fatal("create torbox client", "error", err)
-		return
-	}
-
-	streamService, err := stream.New(
-		tmdbClient,
-		jackettClient,
-		torboxClient,
-		logger,
-	)
-
-	if err != nil {
-		logger.Fatal("init stream service", "error", err)
-		return
-	}
-
-	app, err := stremio.New(
-		manifest,
-		streamService,
-		logger,
-	)
-
-	if err != nil {
-		logger.Fatal("init addon", "error", err)
-		return
-	}
-
-	mux := http.NewServeMux()
-	app.Register(mux)
-
+	// Keep the overall request deadline inside the server write timeout, even
+	// when a search needs several cache batches.
+	const requestTimeout = 85 * time.Second
 	srv := &http.Server{
-		Addr:              ":" + port,
-		Handler:           mux,
+		Addr:              ":" + strconv.Itoa(cfg.Server.Port),
+		Handler:           http.TimeoutHandler(handler, requestTimeout, "upstream timeout"),
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       10 * time.Second,
-		WriteTimeout:      30 * time.Second,
-		IdleTimeout:       60 * time.Second}
+		WriteTimeout:      requestTimeout + 5*time.Second,
+		IdleTimeout:       60 * time.Second,
+	}
+	logger.Info("listening", "address", srv.Addr)
 
-	logger.Info("listening on port", "port", port)
-	logger.Fatal("listen and serve", "err", srv.ListenAndServe())
+	return srv.ListenAndServe()
 }
 
-func loadEnv() {
-	err := godotenv.Load()
+func newHandler(cfg config.Config, httpClient *http.Client, cache tmdb.Cache, logger *log.Logger) (http.Handler, error) {
+	titles, err := tmdb.New(tmdb.Options{
+		APIKey:         cfg.TMDB.APIKey,
+		BaseURL:        cfg.TMDB.BaseURL,
+		TimeoutSeconds: cfg.TMDB.TimeoutSeconds,
+	}, httpClient, cache, logger)
 	if err != nil {
-		log.Warn("load env from file", "error", err)
-	}
-}
-
-func configLoad() (config.Config, error) {
-	loadEnv()
-	config, err := config.LoadConfigFile("config.yml")
-
-	if err != nil {
-		return config, err
+		return nil, err
 	}
 
-	config.Jackett.APIKey = os.Getenv("JACKETT_API_KEY")
-	config.TMDB.APIKey = os.Getenv("TMDB_API_KEY")
-	config.Torbox.APIKey = os.Getenv("TORBOX_API_KEY")
+	indexer, err := jackett.New(jackett.Options{
+		BaseURL: cfg.Jackett.BaseURL,
+		APIKey:  cfg.Jackett.APIKey,
+		Timeout: cfg.Jackett.Timeout,
+	}, httpClient)
+	if err != nil {
+		return nil, err
+	}
 
-	return config, nil
+	player, err := torbox.New(torbox.Options{
+		BaseURL: cfg.Torbox.BaseURL,
+		APIKey:  cfg.Torbox.APIKey,
+		Timeout: cfg.Torbox.Timeout,
+	}, httpClient)
+	if err != nil {
+		return nil, err
+	}
+
+	service := stream.New(titles, indexer, player, cfg.Filter, cfg.Torbox.CachedOnly)
+	app := stremio.New(cfg.Manifest, service, logger)
+
+	return app.Handler(), nil
 }
