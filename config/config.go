@@ -24,7 +24,6 @@ type ManifestConfig struct {
 	Description string   `yaml:"description" json:"description"`
 	Resources   []string `yaml:"resources" json:"resources"`
 	Types       []string `yaml:"types" json:"types"`
-	LegacyTypes []string `yaml:"type" json:"-"`
 	Catalogs    []any    `yaml:"catalogs" json:"catalogs"`
 	Logo        string   `yaml:"logo" json:"logo,omitempty"`
 }
@@ -45,6 +44,7 @@ type TMDBOptions struct {
 type JackettConfig struct {
 	APIKey  string `yaml:"-" json:"-"`
 	BaseURL string `yaml:"baseurl"`
+	Timeout int    `yaml:"timeout"`
 }
 
 type RedisConfig struct {
@@ -68,25 +68,4 @@ type FilterConfig struct {
 	AllowAdult          bool     `yaml:"allowadult"`
 	TrashQualities      []string `yaml:"trashqualities"`
 	MinResolution       string   `yaml:"minresolution"`
-}
-
-// Decode over defaults so explicit false values survive.
-func Defaults() Config {
-	return Config{
-		Server: ServerConfig{Port: 8080, LogLevel: log.InfoLevel},
-		Manifest: ManifestConfig{
-			ID: "com.scrapper", Version: "0.1.0", Name: "Scrapper",
-			Resources: []string{"stream"}, Types: []string{"movie", "series"}, Catalogs: []any{},
-		},
-		Jackett: JackettConfig{BaseURL: "http://localhost:9117"},
-		TMDB:    TMDBOptions{BaseURL: "https://api.themoviedb.org/3", TimeoutSeconds: 30},
-		Torbox:  TorboxConfig{BaseURL: "https://api.torbox.app/v1/api", CachedOnly: true, Timeout: 30},
-		Redis:   RedisConfig{Port: 6379},
-		Filter: FilterConfig{
-			MaxResults: 30, MinPerEpisodeMB: 50, MaxPerEpisodeMB: 20000,
-			DefaultEpisodeCount: 10, AllowSeasonPacks: true, AllowSeriesPacks: true,
-			RequireTitleMatch: true,
-			TrashQualities:    []string{"cam", "ts", "telesync", "telecine", "hdcam", "screener", "scr", "workprint", "r5", "hdtc", "hdts", "tc"},
-		},
-	}
 }
