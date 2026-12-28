@@ -81,3 +81,34 @@ func TestSelectFile(t *testing.T) {
 		})
 	}
 }
+
+func TestAbsoluteEpisodeSelection(t *testing.T) {
+	pack := Playback{Season: 1, Episode: 94, SeriesTitle: "Black Clover"}
+	target := TorrentFile{ID: new(0), Name: "[Anime Time] Black Clover - 094.mkv"}
+	sibling := TorrentFile{ID: new(1), Name: "[Anime Time] Black Clover - 093.mkv"}
+	explicit := TorrentFile{ID: new(2), Name: "Black Clover S01E94.mkv"}
+	for _, tc := range []struct {
+		name  string
+		p     Playback
+		files []TorrentFile
+		id    int
+	}{
+		{"numbered pack", pack, []TorrentFile{target, sibling}, 0},
+		{"explicit match wins", pack, []TorrentFile{target, sibling, explicit}, 2},
+		{"no sibling", pack, []TorrentFile{target}, -1},
+		{"other show", pack, []TorrentFile{target, {Name: "Petit Clover - 093.mkv"}}, -1},
+		{"wrong title", pack, []TorrentFile{sibling, {Name: "Petit Clover - 094.mkv"}}, -1},
+		{"ambiguous", pack, []TorrentFile{sibling, target, {Name: "Black Clover - 094.mp4"}}, -1},
+		{"conflicting folder", pack, []TorrentFile{sibling, {Name: "Season 2/Black Clover - 094.mkv"}}, -1},
+		{"extras", pack, []TorrentFile{sibling, {Name: "Extras/Black Clover - 094.mkv"}}, -1},
+		{"later season", Playback{Season: 2, Episode: 94, SeriesTitle: "Black Clover"}, []TorrentFile{target, sibling}, -1},
+		{"single episode", Playback{Season: 1, Episode: 94, SingleEpisode: true, SeriesTitle: "Black Clover"}, []TorrentFile{target, sibling}, -1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			file, ok := tc.p.SelectFile(tc.files)
+			if ok != (tc.id >= 0) || (ok && (file.ID == nil || *file.ID != tc.id)) {
+				t.Fatalf("got %+v, %v, want id %d", file, ok, tc.id)
+			}
+		})
+	}
+}

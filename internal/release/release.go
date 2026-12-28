@@ -13,10 +13,16 @@ import (
 
 type Info = ptt.Result
 
+var av1 = regexp.MustCompile(`(?i)\bav1\b`)
+
 func Parse(name string) *Info {
 	info := ptt.Parse(name)
 	if info.Resolution == "4k" {
 		info.Resolution = "2160p"
+	}
+	// go-ptt v0.14 doesn't recognize this codec tag.
+	if info.Codec == "" && av1.MatchString(name) {
+		info.Codec = "av1"
 	}
 	return info
 }

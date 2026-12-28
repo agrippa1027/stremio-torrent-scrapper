@@ -14,13 +14,14 @@ type streamResponse struct {
 
 type videoStream struct {
 	Name          string        `json:"name"`
-	Title         string        `json:"title"`
+	Description   string        `json:"description"`
 	URL           string        `json:"url"`
 	BehaviorHints behaviorHints `json:"behaviorHints"`
 }
 
 type behaviorHints struct {
-	NotWebReady bool `json:"notWebReady"`
+	NotWebReady bool   `json:"notWebReady"`
+	VideoSize   uint64 `json:"videoSize,omitempty"`
 }
 
 // A player may request the same link more than once. Keep a bounded set of

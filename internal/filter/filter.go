@@ -36,51 +36,72 @@ var extraQuality = regexp.MustCompile(`(?i)\b(r5|workprint)\b`)
 // Apply keeps the best copy of each release. The result limit is applied after
 // cache availability is known so uncached releases cannot crowd out cached ones.
 func Apply(results []jackett.Torrent, query jackett.SearchQuery, cfg config.FilterConfig) []Candidate {
+	candidates, _ := ApplyWithStats(results, query, cfg)
+	return candidates
+}
+
+// Stats counts rejected rows by their first failed check.
+type Stats map[string]int
+
+// ApplyWithStats accounts for every input row once, either as a candidate or
+// as a rejection. A better duplicate displaces the previously accepted row.
+func ApplyWithStats(results []jackett.Torrent, query jackett.SearchQuery, cfg config.FilterConfig) ([]Candidate, Stats) {
 	title := release.NormalizeTitle(query.Title)
 	seen := make(map[string]int)
 	candidates := make([]Candidate, 0, len(results))
+	stats := make(Stats)
 
 	for _, r := range results {
 		r.InfoHash, r.Magnet = normalizeMagnet(r.InfoHash, r.Magnet)
-		if r.InfoHash == "" ||
-			r.Size == 0 ||
-			r.Seeds < cfg.MinSeeders ||
-			!validCategory(r.Categories, query.Type, cfg.AllowAdult) ||
-			release.IsArchive(r.Title) ||
-			release.IsSampleFile(r.Title) {
+		if reason := metadataRejection(r, query.Type, cfg); reason != "" {
+			stats[reason]++
 			continue
 		}
 
 		i, duplicate := seen[r.InfoHash]
 		if duplicate && candidates[i].Result.Seeds >= r.Seeds {
+			stats["duplicate"]++
 			continue
 		}
 
 		info := release.Parse(r.Title)
-		if info.Error() != nil ||
-			(cfg.RequireTitleMatch && !release.MatchesTitle(info.Title, title)) ||
-			resolutions[info.Resolution] < resolutions[cfg.MinResolution] {
+		switch {
+		case info.Error() != nil:
+			stats["parse_error"]++
+			continue
+		case cfg.RequireTitleMatch && !release.MatchesTitle(info.Title, title):
+			stats["title_mismatch"]++
+			continue
+		case resolutions[info.Resolution] < resolutions[cfg.MinResolution]:
+			stats["low_resolution"]++
+			continue
+		case !cfg.AllowTrashQuality && isTrashQuality(r.Title, info.Quality, cfg.TrashQualities):
+			stats["blocked_quality"]++
 			continue
 		}
 
-		if !cfg.AllowTrashQuality && isTrashQuality(r.Title, info.Quality, cfg.TrashQualities) {
+		kind, reason := classify(info, query)
+		switch {
+		case reason != "":
+			stats[reason]++
+			continue
+		case kind == KindSeasonPack && !cfg.AllowSeasonPacks:
+			stats["season_pack_disabled"]++
+			continue
+		case kind == KindSeriesPack && !cfg.AllowSeriesPacks:
+			stats["series_pack_disabled"]++
 			continue
 		}
 
-		kind := classify(info, query)
-		if kind == KindReject ||
-			(kind == KindSeasonPack && !cfg.AllowSeasonPacks) ||
-			(kind == KindSeriesPack && !cfg.AllowSeriesPacks) {
-			continue
-		}
-
-		if !validSize(r, info, kind, cfg) {
+		if reason := sizeRejection(r, info, kind, cfg); reason != "" {
+			stats[reason]++
 			continue
 		}
 
 		c := Candidate{Result: r, Info: info, Kind: kind}
 		c.Score = score(c)
 		if duplicate {
+			stats["duplicate"]++
 			candidates[i] = c
 			continue
 		}
@@ -89,7 +110,7 @@ func Apply(results []jackett.Torrent, query jackett.SearchQuery, cfg config.Filt
 	}
 
 	slices.SortStableFunc(candidates, func(a, b Candidate) int { return cmp.Compare(b.Score, a.Score) })
-	return candidates
+	return candidates, stats
 }
 
 func isTrashQuality(title, quality string, blocked []string) bool {
@@ -99,60 +120,86 @@ func isTrashQuality(title, quality string, blocked []string) bool {
 	})
 }
 
-func classify(info *release.Info, q jackett.SearchQuery) Kind {
+func classify(info *release.Info, q jackett.SearchQuery) (Kind, string) {
 	movie := q.Type == jackett.QTypeMovie
 	switch {
 	case movie && len(info.Seasons) == 0 && len(info.Episodes) == 0:
-		return KindMovie
+		return KindMovie, ""
 	case movie:
-		return KindReject
+		return KindReject, "series_markers"
 	case release.MatchesEpisode(info, q.Season, q.Episode):
-		return KindEpisode
-	case len(info.Episodes) > 0:
-		return KindReject
-	case len(info.Seasons) == 0 && info.Complete:
-		return KindSeriesPack
+		return KindEpisode, ""
+	case len(info.Seasons) == 0 && len(info.Episodes) == 0 && info.Complete:
+		return KindSeriesPack, ""
+	case len(info.Seasons) == 0:
+		return KindReject, "missing_season"
 	case !slices.Contains(info.Seasons, q.Season):
-		return KindReject
+		return KindReject, "wrong_season"
+	case len(info.Episodes) > 0:
+		return KindReject, "wrong_episode"
 	case len(info.Seasons) == 1:
-		return KindSeasonPack
+		return KindSeasonPack, ""
 	default:
-		return KindSeriesPack
+		return KindSeriesPack, ""
 	}
 }
 
-func validCategory(categories []uint, typ jackett.QType, allowAdult bool) bool {
+func metadataRejection(r jackett.Torrent, typ jackett.QType, cfg config.FilterConfig) string {
+	switch {
+	case r.InfoHash == "":
+		return "invalid_hash"
+	case r.Size == 0:
+		return "missing_size"
+	case r.Seeds < cfg.MinSeeders:
+		return "low_seeders"
+	}
 	target := uint(2)
 	if typ == jackett.QTypeSeries {
 		target = 5
 	}
-	match := len(categories) == 0
-	for _, cat := range categories {
-		if cat/1000 == 6 && !allowAdult {
-			return false
+	match := len(r.Categories) == 0
+	for _, cat := range r.Categories {
+		if cat/1000 == 6 && !cfg.AllowAdult {
+			return "adult_category"
 		}
 		if cat/1000 == target {
 			match = true
 		}
 	}
-	return match
+	switch {
+	case !match:
+		return "wrong_category"
+	case release.IsArchive(r.Title):
+		return "archive"
+	case release.IsSampleFile(r.Title):
+		return "sample"
+	}
+	return ""
 }
 
-func validSize(r jackett.Torrent, info *release.Info, kind Kind, cfg config.FilterConfig) bool {
+func sizeRejection(r jackett.Torrent, info *release.Info, kind Kind, cfg config.FilterConfig) string {
 	if kind == KindMovie {
-		return true
+		return ""
 	}
-	// File counts cover the entire pack, including multi-season releases.
-	pack := kind == KindSeasonPack || kind == KindSeriesPack
-	episodes := 1
+	// An explicit episode range is more precise than the pack's file count,
+	// which can also include subtitles and extras.
+	var episodes int
 	switch {
-	case pack && r.Files > 0:
+	case kind == KindEpisode:
+		episodes = len(info.Episodes)
+	case r.Files > 0:
 		episodes = int(min(r.Files, 60))
-	case pack:
+	default:
 		episodes = cfg.DefaultEpisodeCount * max(1, len(info.Seasons))
 	}
 	perEpisode := r.Size / uint64(episodes)
-	return perEpisode >= cfg.MinPerEpisodeMB<<20 && perEpisode <= cfg.MaxPerEpisodeMB<<20
+	switch {
+	case perEpisode < cfg.MinPerEpisodeMB<<20:
+		return "episode_too_small"
+	case perEpisode > cfg.MaxPerEpisodeMB<<20:
+		return "episode_too_large"
+	}
+	return ""
 }
 
 func score(c Candidate) int {

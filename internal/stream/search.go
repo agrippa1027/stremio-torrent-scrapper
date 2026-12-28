@@ -4,6 +4,8 @@ package stream
 import (
 	"context"
 	"fmt"
+	"maps"
+	"slices"
 	"time"
 
 	"charm.land/log/v2"
@@ -33,6 +35,7 @@ func (s *StreamService) Search(ctx context.Context, q SearchQuery) ([]Result, er
 		return nil, fmt.Errorf("lookup title: %w", err)
 	}
 	if title == "" {
+		log.FromContext(ctx).Debug("search skipped", "reason", "title_not_found")
 		return nil, nil
 	}
 
@@ -45,10 +48,14 @@ func (s *StreamService) Search(ctx context.Context, q SearchQuery) ([]Result, er
 		return nil, err
 	}
 	start := time.Now()
-	candidates := filter.Apply(results, query, s.filter)
-	log.FromContext(ctx).Debug("filtered Jackett results", "results", len(results),
-		"candidates", len(candidates), "duration", time.Since(start))
-	return s.available(ctx, candidates, q)
+	candidates, rejected := filter.ApplyWithStats(results, query, s.filter)
+	fields := []any{"results", len(results), "candidates", len(candidates), "rejected", len(results) - len(candidates)}
+	for _, reason := range slices.Sorted(maps.Keys(rejected)) {
+		fields = append(fields, reason, rejected[reason])
+	}
+	log.FromContext(ctx).Debug("filtered Jackett results", append(fields, "duration", time.Since(start))...)
+
+	return s.available(ctx, candidates, query)
 }
 
 func (s *StreamService) Resolve(ctx context.Context, p torbox.Playback) (string, error) {

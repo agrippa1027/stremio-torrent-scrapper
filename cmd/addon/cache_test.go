@@ -105,7 +105,7 @@ func TestJackettCacheReusesSeasonAndRechecksTorBox(t *testing.T) {
 	}
 	for i, suffix := range []string{"05:16", "5:16", "5:17"} {
 		w := get(t, h, "/stream/series/tt0903747:"+suffix+".json", 200)
-		if strings.Contains(w.Body.String(), "Breaking.Bad.S05.1080p") != (i != 1) {
+		if strings.Contains(w.Body.String(), "Season pack") != (i != 1) {
 			t.Fatalf("search %d returned stale availability: %s", i+1, w.Body)
 		}
 	}

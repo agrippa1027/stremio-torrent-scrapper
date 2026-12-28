@@ -121,9 +121,14 @@ func TestDebugLogs(t *testing.T) {
 				// A malformed pack response includes private data in the library error.
 				return 502, "private-tracker-response"
 			}
-			return 200, rss(item("Breaking.Bad.S05E16.1080p", cachedHash))
+			return 200, rss(item("Breaking.Bad.S05E16.1080p", cachedHash) +
+				item("Breaking.Bad.S05E15", strings.Repeat("d", 40)) +
+				item("private-release", "") +
+				item("Breaking.Bad.S05E16.2160p", uncachedHash) +
+				item("Breaking.Bad.S05.2160p", wrongPackHash) +
+				item("Breaking.Bad.S05E16.720p", strings.Repeat("e", 40)))
 		case "/v1/api/torrents/checkcached":
-			return 200, fmt.Sprintf(`{"success":true,"data":{%q:{}}}`, cachedHash)
+			return 200, fmt.Sprintf(`{"success":true,"data":{%q:{},%q:{"files":[{"name":"private-S05E01.mkv"}]}}}`, cachedHash, wrongPackHash)
 		default:
 			t.Errorf("unexpected request %s", r.URL)
 			return 500, ""
@@ -147,7 +152,11 @@ func TestDebugLogs(t *testing.T) {
 	get(t, h, url, 200)
 	get(t, h, "/torbox/stream/private-token", 404)
 	for _, want := range []string{"id=tt0903747", "kind=episode outcome=ok", "kind=season outcome=failed",
-		"candidates=1", "cached=1", "streams=1", "duration=", "playback link missing or expired"} {
+		"lookups=2 failed=1 skipped_deadline=0", "episode_results=6 season_results=0",
+		"results=6 candidates=4 rejected=2 invalid_hash=1 wrong_episode=1",
+		"checked=4 cached=2 accepted=1", "uncached_rejected=1 no_matching_video=1",
+		"limit=1 skipped_after_limit=1 streams=1 file_check_deferred=1",
+		"duration=", "playback link missing or expired"} {
 		if !strings.Contains(logs.String(), want) {
 			t.Errorf("missing %q in logs: %s", want, logs.String())
 		}
@@ -232,19 +241,21 @@ func testSeriesSearchAndPlayback(t *testing.T, files, fileID string, wantLookups
 	if creates != 0 || checks != 1 {
 		t.Fatalf("search made %d create and %d cache calls", creates, checks)
 	}
-	for _, secret := range []string{"-key", "magnet:", cachedHash, "infoHash"} {
-		if strings.Contains(w.Body.String(), secret) {
-			t.Fatalf("exposed %s in stream response", secret)
+	for _, unwanted := range []string{"-key", "magnet:", cachedHash, "infoHash", "thumbnail", "badges", "/labels/"} {
+		if strings.Contains(w.Body.String(), unwanted) {
+			t.Fatalf("unexpected %s in stream response", unwanted)
 		}
 	}
 	var res struct {
-		Streams []struct{ URL, Name, Title string }
+		Streams []struct{ URL, Name, Description string }
 	}
 	if err := json.Unmarshal(w.Body.Bytes(), &res); err != nil || len(res.Streams) != 1 {
 		t.Fatalf("unexpected results %s, %v", w.Body, err)
 	}
 	s := res.Streams[0]
-	if !strings.HasPrefix(s.URL, "https://addon.test/torbox/stream/") || s.Title != "Breaking.Bad.S05.1080p" || s.Name != "TorBox [cached] 1080p" {
+	if !strings.HasPrefix(s.URL, "https://addon.test/torbox/stream/") || s.Name != "1080p" ||
+		!strings.HasPrefix(s.Description, "Breaking Bad S05E16") ||
+		!strings.Contains(s.Description, "Season pack · 8.0 GiB\nTorBox cached") {
 		t.Fatalf("bad stream: %+v", s)
 	}
 	// Replay must also work when TorBox reports an existing torrent.
@@ -330,8 +341,11 @@ func TestUncachedMovie(t *testing.T) {
 		}
 	})
 	w := get(t, h, "http://addon.test/stream/movie/tt0133093.json", 200)
-	var res struct{ Streams []struct{ URL, Name string } }
-	if err := json.Unmarshal(w.Body.Bytes(), &res); err != nil || len(res.Streams) != 1 || !strings.Contains(res.Streams[0].Name, "[add]") {
+	var res struct {
+		Streams []struct{ URL, Name, Description string }
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &res); err != nil || len(res.Streams) != 1 ||
+		res.Streams[0].Name != "1080p · 8.0 GiB" || res.Streams[0].Description != "The Matrix (1999)\nAdd to TorBox · 0 seeds" {
 		t.Fatalf("unexpected movie results: %s, %v", w.Body, err)
 	}
 	get(t, h, res.Streams[0].URL, 503)

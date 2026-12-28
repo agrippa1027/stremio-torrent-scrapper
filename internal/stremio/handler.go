@@ -70,19 +70,8 @@ func (a *Addon) streamHandler(w http.ResponseWriter, r *http.Request) {
 
 	resp := streamResponse{Streams: make([]videoStream, 0, len(results))}
 	for _, result := range results {
-		label := "TorBox [add]"
-		if result.Cached {
-			label = "TorBox [cached]"
-		}
-		if result.Resolution != "" {
-			label += " " + result.Resolution
-		}
-		resp.Streams = append(resp.Streams, videoStream{
-			Name:          label,
-			Title:         result.Title,
-			URL:           base + "/torbox/stream/" + a.links.add(result.Playback),
-			BehaviorHints: behaviorHints{NotWebReady: true},
-		})
+		url := base + "/torbox/stream/" + a.links.add(result.Playback)
+		resp.Streams = append(resp.Streams, formatStream(result, url))
 	}
 
 	w.Header().Set("Cache-Control", "no-store")

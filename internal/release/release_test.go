@@ -48,3 +48,9 @@ func TestSampleMarkers(t *testing.T) {
 		}
 	}
 }
+
+func TestAV1Tag(t *testing.T) {
+	if Parse("Show S01 [1080p][AV1]").Codec != "av1" || Parse("Show S01 [av12]").Codec != "" {
+		t.Fatal("expected only a standalone AV1 tag to identify the codec")
+	}
+}

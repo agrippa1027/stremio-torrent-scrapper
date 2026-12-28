@@ -1,6 +1,7 @@
 package filter
 
 import (
+	"maps"
 	"strings"
 	"testing"
 
@@ -82,6 +83,49 @@ func TestNormalizeDeduplicateAndRank(t *testing.T) {
 	}
 }
 
+func TestExplicitEpisodeRangeSize(t *testing.T) {
+	q := jackett.SearchQuery{Type: jackett.QTypeSeries, Title: "Black Clover", Season: 1, Episode: 94}
+	row := jackett.Torrent{
+		Title: "Black Clover (2017) [S01] [52-102] [1080p H264]", InfoHash: hashA, Size: 55091 << 20,
+	}
+	got, stats := ApplyWithStats([]jackett.Torrent{row}, q, testFilter())
+	if len(got) != 1 || got[0].Kind != KindEpisode || len(got[0].Info.Episodes) != 51 {
+		t.Fatalf("expected a 51-episode release, got %+v, rejections %v", got, stats)
+	}
+
+	// Even a single file may contain more than one episode.
+	row.Files = 1
+	row.Size = (51 * 50 << 20) - 1
+	got, stats = ApplyWithStats([]jackett.Torrent{row}, q, testFilter())
+	if len(got) != 0 || stats["episode_too_small"] != 1 {
+		t.Fatalf("expected undersized range to be rejected, got %+v, rejections %v", got, stats)
+	}
+}
+
+func TestStatsAccountForEachRowOnce(t *testing.T) {
+	const title = "Breaking.Bad.S05E16.1080p"
+	rows := []jackett.Torrent{
+		{}, // Missing both hash and size.
+		{InfoHash: hashA},
+		{Title: title, InfoHash: hashA, Size: 1 << 30, Seeds: 1},
+		{Title: title, InfoHash: hashA, Size: 1 << 30, Seeds: 2},
+		{Title: title, InfoHash: hashA, Size: 1 << 30, Seeds: 1},
+		{Title: "Breaking.Bad.S05E15", InfoHash: hashA, Size: 1 << 30, Seeds: 3},
+		{Title: "Breaking.Bad.S04E15", InfoHash: hashB, Size: 1 << 30},
+		{Title: "Breaking.Bad.1080p", InfoHash: hashB, Size: 1 << 30},
+		{Title: "Other.Show.S05E15", InfoHash: hashB, Size: 1 << 30},
+		{Title: title, InfoHash: hashB, Size: 25 << 30},
+	}
+	got, stats := ApplyWithStats(rows, series, testFilter())
+	want := Stats{
+		"invalid_hash": 1, "missing_size": 1, "duplicate": 2, "wrong_episode": 1,
+		"wrong_season": 1, "missing_season": 1, "title_mismatch": 1, "episode_too_large": 1,
+	}
+	if len(got) != 1 || got[0].Result.Seeds != 2 || !maps.Equal(stats, want) {
+		t.Fatalf("got %+v, rejections %v, want best valid copy and %v", got, stats, want)
+	}
+}
+
 func TestNormalizeMagnet(t *testing.T) {
 	canonical := "magnet:?xt=urn:btih:" + hashA
 	multiple := "magnet:?xt=urn:other:1&xt=urn:btih:bad&xt=urn:btih:" + hashB + "&xt=URN:BTIH:" + strings.ToUpper(hashA)
@@ -111,7 +155,10 @@ func TestMovieCategories(t *testing.T) {
 		})
 	}
 	query := jackett.SearchQuery{Type: jackett.QTypeMovie, Title: "The Matrix"}
-	got := Apply(rows, query, testFilter())
+	got, stats := ApplyWithStats(rows, query, testFilter())
+	if !maps.Equal(stats, Stats{"adult_category": 1, "wrong_category": 1}) {
+		t.Fatalf("unexpected movie rejections: %v", stats)
+	}
 	if len(got) != 1 || got[0].Kind != KindMovie || got[0].Info.Resolution != "2160p" || got[0].Result.InfoHash != strings.Repeat("c", 40) {
 		t.Fatalf("unexpected movie results: %+v", got)
 	}

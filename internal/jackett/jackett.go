@@ -94,13 +94,21 @@ func (j *Client) Search(ctx context.Context, query SearchQuery) ([]Torrent, erro
 
 	// A failed indexer must neither cancel its siblings nor discard their results.
 	// Merge in request order so equally ranked releases stay in a stable order.
-	batches := make([][]Torrent, len(requests))
+	type lookup struct {
+		rows    []Torrent
+		started bool
+		failed  bool
+	}
+	batches := make([]lookup, len(requests))
 	var group errgroup.Group
 	group.SetLimit(16)
 	for i, req := range requests {
 		group.Go(func() error {
+			if err := searchCtx.Err(); err != nil {
+				return err
+			}
 			batch, err := j.fetch(searchCtx, query.IMDBID, req)
-			batches[i] = batch
+			batches[i] = lookup{rows: batch, started: true, failed: err != nil}
 			return err
 		})
 	}
@@ -110,9 +118,25 @@ func (j *Client) Search(ctx context.Context, query SearchQuery) ([]Torrent, erro
 		return nil, err
 	}
 	var results []Torrent
-	for _, batch := range batches {
-		results = append(results, batch...)
+	var seasonRows, failed, skipped int
+	for i, batch := range batches {
+		if !batch.started {
+			skipped++
+			continue
+		}
+		if batch.failed {
+			failed++
+		}
+		if tv := requests[i].TV; tv != nil && tv.Episode == 0 {
+			seasonRows += len(batch.rows)
+		}
+		results = append(results, batch.rows...)
 	}
+	fields := []any{"lookups", len(requests), "failed", failed, "skipped_deadline", skipped, "results", len(results)}
+	if query.Type == QTypeSeries {
+		fields = append(fields, "episode_results", len(results)-seasonRows, "season_results", seasonRows)
+	}
+	log.FromContext(ctx).Debug("Jackett results merged", fields...)
 	if len(results) == 0 && err != nil {
 		return nil, j.searchError(ctx, errors.Join(err, searchCtx.Err()))
 	}
@@ -154,9 +178,6 @@ func torrents(results []jackett.Result) []Torrent {
 }
 
 func (j *Client) fetch(ctx context.Context, imdbID string, req *jackett.FetchRequest) ([]Torrent, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
 	start := time.Now()
 	id := req.Trackers()[0]
 	kind := "movie"
