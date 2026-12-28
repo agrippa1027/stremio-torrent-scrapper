@@ -1,6 +1,7 @@
 package tmdb
 
 import (
+	"context"
 	"net/http"
 	"net/url"
 	"time"
@@ -9,11 +10,16 @@ import (
 	"github.com/redis/go-redis/v9"
 )
 
+type Cache interface {
+	Get(context.Context, string) *redis.StringCmd
+	Set(context.Context, string, any, time.Duration) *redis.StatusCmd
+}
+
 type Client struct {
 	host    *url.URL
 	key     string
 	http    *http.Client
-	redis   *redis.Client
+	redis   Cache
 	timeout time.Duration
 	logger  *log.Logger
 }

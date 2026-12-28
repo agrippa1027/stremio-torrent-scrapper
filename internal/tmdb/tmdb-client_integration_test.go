@@ -1,3 +1,5 @@
+//go:build integration
+
 package tmdb
 
 import (
@@ -7,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"charm.land/log/v2"
 	"github.com/joho/godotenv"
 )
 
@@ -36,7 +39,7 @@ func newLiveClient(t *testing.T) *Client {
 		Timeout:   30 * time.Second,
 	}
 
-	client, err := New(opt, httpClient)
+	client, err := New(opt, httpClient, nil, log.Default())
 	if err != nil {
 		t.Fatalf("NewClient: %v", err)
 	}
@@ -44,7 +47,7 @@ func newLiveClient(t *testing.T) *Client {
 	return client
 }
 
-func TestTVTitleByIMDB_Integration(t *testing.T) {
+func TestTitleByIMDB_Integration(t *testing.T) {
 	client := newLiveClient(t)
 
 	t.Run("known TV series", func(t *testing.T) {
@@ -73,7 +76,7 @@ func TestTVTitleByIMDB_Integration(t *testing.T) {
 		}
 	})
 
-	t.Run("movie id yields no tv results", func(t *testing.T) {
+	t.Run("known movie", func(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 		defer cancel()
 

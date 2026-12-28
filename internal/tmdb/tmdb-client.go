@@ -3,6 +3,7 @@ package tmdb
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -10,23 +11,30 @@ import (
 	"strings"
 	"time"
 
+	"charm.land/log/v2"
 	"github.com/redis/go-redis/v9"
 )
 
-func New(opts Options, httpClient *http.Client, redisClient *redis.Client, logger *Logger) (*Client, error) {
-	if opts.APIKey == "" {
+func New(opts Options, httpClient *http.Client, redisClient Cache, logger *log.Logger) (*Client, error) {
+	if strings.TrimSpace(opts.APIKey) == "" {
 		return nil, fmt.Errorf("missing TMDB API key")
+	}
+	if opts.TimeoutSeconds <= 0 {
+		return nil, errors.New("TMDB timeout must be positive")
 	}
 
 	parsed, err := url.Parse(opts.BaseURL)
-	if err != nil {
-		return nil, fmt.Errorf("invalid TMDB base URL: %w", err)
+	if err != nil || parsed.Hostname() == "" || (parsed.Scheme != "http" && parsed.Scheme != "https") {
+		return nil, errors.New("invalid TMDB base URL")
 	}
 
 	if httpClient == nil {
 		return nil, fmt.Errorf("http client is required")
 	}
 
+	if logger == nil {
+		return nil, errors.New("TMDB logger is required")
+	}
 	return &Client{
 		host:    parsed,
 		key:     opts.APIKey,
@@ -43,43 +51,49 @@ func (c *Client) TitleByIMDB(ctx context.Context, imdbID string) (string, error)
 
 	imdbID = strings.TrimSpace(imdbID)
 	if imdbID == "" {
-		return "", fmt.Errorf("[TMDB][TitleByIMDB] imdb id is required")
+		return "", fmt.Errorf("imdb id is required")
 	}
 
-	cachedResult, err := c.redis.Get(ctx, imdbID).Result()
-	if err != nil {
-		return "", fmt.Errorf("[TMDB][TitleByIMDB] failed to get cached title: %w", err)
-	}
-	if cachedResult != "" {
-		c.logger.Info("[TMDB][TitleByIMDB] using cached title: ", "imdbID", imdbID, "title", cachedResult)
-		return cachedResult, nil
+	if c.redis != nil {
+		cached, err := c.redis.Get(ctx, imdbID).Result()
+		switch {
+		case err == nil && cached != "":
+			return cached, nil
+		case ctx.Err() != nil:
+			return "", ctx.Err()
+		case err != nil && !errors.Is(err, redis.Nil):
+			c.logger.Warn("title cache unavailable", "error", err)
+		}
 	}
 
 	findRequest, err := c.newFindRequest(ctx, imdbID)
 	if err != nil {
-		return "", fmt.Errorf("[TMDB][TitleByIMDB] failed to create find request: %w", err)
+		return "", fmt.Errorf("failed to create find request: %w", err)
 	}
 
 	resp, err := c.http.Do(findRequest)
 	if err != nil {
-		return "", fmt.Errorf("[TMDB][TitleByIMDB] failed to send find request: %w", err)
+		return "", fmt.Errorf("failed to send find request: %w", err)
 	}
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
-		return "", fmt.Errorf("[TMDB][TitleByIMDB] status: %s for request: %s", resp.Status, findRequest.URL)
+		return "", fmt.Errorf("status: %s for request: %s", resp.Status, findRequest.URL)
 	}
 
 	var result findResponse
 
 	if err := json.NewDecoder(resp.Body).Decode(&result); err != nil {
-		return "", fmt.Errorf("[TMDB][TitleByIMDB] decode TMDB find response: %w", err)
+		return "", fmt.Errorf("decode TMDB find response: %w", err)
 	}
 
-	title := result.title()
+	title := strings.TrimSpace(result.title())
+	if title == "" || c.redis == nil {
+		return title, nil
+	}
 
-	if err := c.redis.Set(ctx, imdbID, title, 0).Err(); err != nil {
-		c.logger.Error("[TMDB][TitleByIMDB] failed to set cached title: ", "error", err)
+	if err := c.redis.Set(ctx, imdbID, title, 24*time.Hour).Err(); err != nil {
+		c.logger.Warn("cache title", "error", err)
 	}
 
 	return title, nil
