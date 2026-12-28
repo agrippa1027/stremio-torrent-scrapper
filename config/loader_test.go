@@ -74,7 +74,7 @@ func TestExampleConfig(t *testing.T) {
 		t.Fatal(err)
 	}
 	if c.Server.Port != 8123 || c.Server.LogLevel != log.InfoLevel ||
-		!c.Torbox.CachedOnly || c.Jackett.Timeout != 30 || !slices.Contains(c.Filter.TrashQualities, "hdts") {
+		!c.Torbox.CachedOnly || c.Jackett.Timeout != 8 || !slices.Contains(c.Filter.TrashQualities, "hdts") {
 		t.Fatal("expected the environment and example settings")
 	}
 	if c.Manifest.Catalogs == nil || len(c.Manifest.Catalogs) != 0 {

@@ -26,7 +26,7 @@ At startup the addon reads `config.yml` and an optional `.env` from the working 
 - Specify the listening port with `PORT` or `server.port` in YAML. `PORT` takes precedence.
 - Provide the manifest ID, name, version, resources, types and catalogs. Use `manifest.types` (plural) with `movie`, `series` or both. Use `catalogs: []` for no catalogs. The description and logo are optional.
 - Set a `baseurl` and a positive `timeout` in seconds for each of Jackett, TMDB and TorBox. Specify `torbox.cachedonly` and every `filter` setting, including `trashqualities`. Write `false`, `0` or `""` explicitly where applicable.
-- Omit the entire `redis` section to disable the title cache. If enabled, specify `host`, `port` and `db`, including `db: 0` for database zero. Keep credentials in `REDIS_USERNAME` and `REDIS_PASSWORD` in the environment or `.env`. Leave the username blank for password-only authentication.
+- Omit the entire `redis` section to disable both the TMDB and Jackett caches. If enabled, specify `host`, `port` and `db`, including `db: 0` for database zero. Keep credentials in `REDIS_USERNAME` and `REDIS_PASSWORD` in the environment or `.env`. Leave the username blank for password-only authentication.
 
 ## Search and playback
 
@@ -36,11 +36,25 @@ curl http://localhost:8080/stream/movie/tt0133093.json
 curl http://localhost:8080/stream/series/tt0386676:05:16.json
 ```
 
-Search checks titles, categories, release quality, episode markers and sizes. It deduplicates by info hash, ranks releases, and checks cache availability in batches. The result limit applies after availability checks. A successful search without matches returns `{"streams":[]}`.
+The addon discovers configured indexers from Jackett once a minute and queries them individually in parallel. `jackett.timeout` sets one deadline for discovery and all Jackett lookups, including season packs. The example uses 8 seconds. When a source times out, the addon keeps results from the others. TMDB and TorBox have separate timeouts.
+
+After two consecutive failed lookups, the addon skips live requests to that indexer for two minutes. Episode and season lookups count separately. Cached results remain available during the pause. Set `LOG_LEVEL=debug` to see each indexer's timing and outcome.
+
+Redis stores TMDB titles for 24 hours. The Jackett cache uses one Redis hash per lookup and assumes a single Jackett instance per Redis database. Each indexer's successful, nonempty results expire independently after 30 minutes. This uses [HSETEX](https://redis.io/docs/latest/commands/hsetex/) on Redis 8 or newer. If Redis is unavailable, searches go directly to the upstream services.
+
+| Lookup | Example Redis key |
+| --- | --- |
+| Movie | `jackett:tt0133093` |
+| Season shared across episodes | `jackett:tt0386676:5` |
+| Episode | `jackett:tt0386676:5:16` |
+
+Use `HTTL jackett:tt0386676:5:16 FIELDS 1 <indexer_id>` to check an indexer's remaining lifetime in seconds.
+
+Each search checks titles, categories, release quality, episode markers and sizes. It deduplicates by info hash, ranks releases, and checks TorBox availability in batches, even when Jackett results come from Redis. The result limit applies after availability checks. A successful search without matches returns `{"streams":[]}`.
 
 Set `torbox.cachedonly` to `true` to show only cached results or `false` to include uncached results marked `[add]`. Opening a playback URL creates or reuses the selected torrent in your account. An unfinished download returns HTTP 503 with a retry delay. A pack without the requested episode returns HTTP 404.
 
-Playback links point back to the addon. The process keeps up to 4,096 links for six hours. Repeat the search after a restart or if a link expires. Redis caches successful TMDB lookups for 24 hours when enabled.
+Playback links point back to the addon. The process keeps up to 4,096 links for six hours. Repeat the search after a restart or if a link expires.
 
 Per-episode size limits use MiB and apply to series. When a pack has no file count, the filter estimates its size per episode using `filter.defaultepisodecount`. Accepted minimum resolutions are `480p`, `720p`, `1080p`, `2160p`, and an empty string for no minimum.
 

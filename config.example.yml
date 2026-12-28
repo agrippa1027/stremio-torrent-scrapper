@@ -10,13 +10,14 @@ manifest:
 
 jackett:
   baseurl: http://localhost:9117
-  timeout: 30
+  # Total seconds for discovery and parallel indexer searches.
+  timeout: 8
 
 tmdb:
   baseurl: https://api.themoviedb.org/3
   timeout: 30
 
-# Omit this section to run without a title cache.
+# Omit this section to disable TMDB title and Jackett result caching.
 # Set REDIS_USERNAME and REDIS_PASSWORD in the environment if needed.
 redis:
   host: localhost

@@ -9,11 +9,22 @@ import (
 	"sync"
 	"time"
 
+	"charm.land/log/v2"
 	jackett "github.com/webtor-io/go-jackett"
+	"golang.org/x/sync/errgroup"
+
+	"scrapper/internal/cache"
 )
 
 type Client struct {
-	client *jackett.Client
+	client  *jackett.Client
+	timeout time.Duration
+	redis   cache.HashStore
+
+	mu        sync.Mutex
+	indexers  []string
+	refreshAt time.Time
+	failures  map[string]indexerFailures
 }
 
 func New(opt Options, httpClient *http.Client) (*Client, error) {
@@ -40,52 +51,87 @@ func New(opt Options, httpClient *http.Client) (*Client, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Client{client: j}, nil
+	return &Client{
+		client:   j,
+		timeout:  client.Timeout,
+		redis:    opt.Cache,
+		failures: make(map[string]indexerFailures),
+	}, nil
 }
 
-func searchRequests(query SearchQuery) (*jackett.FetchRequest, *jackett.FetchRequest, error) {
+func searchRequests(query SearchQuery, id string) []*jackett.FetchRequest {
 	if query.Type == QTypeMovie {
-		return jackett.NewMovieSearch().WithQuery(query.Title).Build(), nil, nil
-	}
-	if query.Type != QTypeSeries {
-		return nil, nil, fmt.Errorf("unsupported search type: %s", query.Type)
+		return []*jackett.FetchRequest{jackett.NewMovieSearch().WithTrackers(id).WithQuery(query.Title).Build()}
 	}
 
-	tv := jackett.NewTVSearch().WithQuery(query.Title).WithSeason(uint(query.Season))
-	episode := tv.WithEpisode(uint(query.Episode)).Build()
-	if !query.IncludePacks {
-		return episode, nil, nil
+	tv := jackett.NewTVSearch().WithTrackers(id).WithQuery(query.Title).WithSeason(uint(query.Season))
+	requests := []*jackett.FetchRequest{tv.WithEpisode(uint(query.Episode)).Build()}
+	if query.IncludePacks {
+		// Some indexers exclude season packs when given an episode number.
+		requests = append(requests, tv.Build())
 	}
-
-	// Some indexers exclude all season packs when given an episode number.
-	return episode, tv.Build(), nil
+	return requests
 }
 
 func (j *Client) Search(ctx context.Context, query SearchQuery) ([]Torrent, error) {
-	req, packs, err := searchRequests(query)
-	if err != nil {
-		return nil, err
+	if query.Type != QTypeMovie && query.Type != QTypeSeries {
+		return nil, fmt.Errorf("unsupported search type: %s", query.Type)
 	}
 
-	var extra []jackett.Result
-	var packErr error
-	var wg sync.WaitGroup
-	if packs != nil {
-		wg.Go(func() {
-			extra, packErr = j.client.Fetch(ctx, packs)
+	// One budget includes discovery, capability checks and both TV queries.
+	// Keep the caller's context alive for TorBox when this deadline expires.
+	searchCtx, cancel := context.WithTimeoutCause(ctx, j.timeout, errSearchBudget)
+	defer cancel()
+	ids, err := j.configuredIndexers(searchCtx)
+	if err != nil {
+		return nil, j.searchError(ctx, err)
+	}
+	log.FromContext(ctx).Debug("Jackett search started", "timeout", j.timeout, "indexers", len(ids))
+	var requests []*jackett.FetchRequest
+	for _, id := range ids {
+		requests = append(requests, searchRequests(query, id)...)
+	}
+
+	// A failed indexer must neither cancel its siblings nor discard their results.
+	// Merge in request order so equally ranked releases stay in a stable order.
+	batches := make([][]Torrent, len(requests))
+	var group errgroup.Group
+	group.SetLimit(16)
+	for i, req := range requests {
+		group.Go(func() error {
+			batch, err := j.fetch(searchCtx, query.IMDBID, req)
+			batches[i] = batch
+			return err
 		})
 	}
-	results, err := j.client.Fetch(ctx, req)
-	wg.Wait()
-	results = append(results, extra...)
-	if ctx.Err() != nil {
-		return nil, ctx.Err()
-	}
-	if len(results) == 0 && (err != nil || packErr != nil) {
-		// Library errors may contain the entire response and private tracker URLs.
-		return nil, errors.New("Jackett search failed")
-	}
+	err = group.Wait()
 
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	var results []Torrent
+	for _, batch := range batches {
+		results = append(results, batch...)
+	}
+	if len(results) == 0 && err != nil {
+		return nil, j.searchError(ctx, errors.Join(err, searchCtx.Err()))
+	}
+	return results, nil
+}
+
+// Library errors can contain entire responses and private tracker URLs.
+func (j *Client) searchError(ctx context.Context, err error) error {
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return fmt.Errorf("Jackett search timed out (limit %s): %w", j.timeout, context.DeadlineExceeded)
+	}
+	return errors.New("Jackett search failed")
+}
+
+// Keep only the fields we use. Jackett download URLs can contain API keys.
+func torrents(results []jackett.Result) []Torrent {
 	out := make([]Torrent, 0, len(results))
 	for _, result := range results {
 		magnet := result.MagnetURI
@@ -104,5 +150,79 @@ func (j *Client) Search(ctx context.Context, query SearchQuery) ([]Torrent, erro
 			Freeleech:  result.DownloadVolumeFactor == 0,
 		})
 	}
-	return out, nil
+	return out
+}
+
+func (j *Client) fetch(ctx context.Context, imdbID string, req *jackett.FetchRequest) ([]Torrent, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	start := time.Now()
+	id := req.Trackers()[0]
+	kind := "movie"
+	if req.TV != nil {
+		kind = "episode"
+		if req.TV.Episode == 0 {
+			kind = "season"
+		}
+	}
+	key, cached := j.cachedResults(ctx, imdbID, id, req)
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if len(cached) > 0 {
+		log.FromContext(ctx).Debug("Jackett cache hit", "indexer", id, "kind", kind,
+			"results", len(cached), "duration", time.Since(start))
+		return cached, nil
+	}
+	if j.coolingDown(id) {
+		log.FromContext(ctx).Debug("Jackett indexer cooling down", "indexer", id, "kind", kind)
+		return nil, errors.New("indexer cooling down")
+	}
+
+	results, err := j.client.Fetch(ctx, req)
+	if errors.Is(err, &jackett.UnsupportedError{}) {
+		// Jackett's aggregate endpoint also falls back to a text query.
+		results, err = j.client.Fetch(ctx, textSearch(req))
+	}
+	// A failed lookup can be masked by results from the other one.
+	outcome := "ok"
+	switch {
+	case errors.Is(err, context.DeadlineExceeded):
+		outcome = "timeout"
+	case errors.Is(err, context.Canceled):
+		outcome = "canceled"
+	case errors.Is(err, &jackett.UnsupportedError{}):
+		outcome = "unsupported"
+	case err != nil:
+		outcome = "failed"
+	}
+	log.FromContext(ctx).Debug("Jackett lookup finished", "indexer", id, "kind", kind, "outcome", outcome,
+		"results", len(results), "duration", time.Since(start))
+	if errors.Is(err, &jackett.UnsupportedError{}) {
+		return nil, nil
+	}
+	// A caller disconnecting or imposing a shorter deadline says nothing
+	// about the indexer's health.
+	if ctx.Err() == nil || context.Cause(ctx) == errSearchBudget {
+		j.recordLookup(id, err)
+	}
+	out := torrents(results)
+	if key != "" && err == nil && len(out) > 0 && ctx.Err() == nil {
+		j.cacheResults(ctx, key, id, out)
+	}
+	return out, err
+}
+
+func textSearch(req *jackett.FetchRequest) *jackett.FetchRequest {
+	var title string
+	if tv := req.TV; tv != nil {
+		title = fmt.Sprintf("%s S%02d", tv.Query, tv.Season)
+		if tv.Episode > 0 {
+			title += fmt.Sprintf("E%02d", tv.Episode)
+		}
+	} else {
+		title = req.Movie.Query
+	}
+	return jackett.NewRawSearch().WithTrackers(req.Trackers()...).WithQuery(title).Build()
 }

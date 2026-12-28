@@ -4,6 +4,9 @@ import (
 	"context"
 	"fmt"
 	"slices"
+	"time"
+
+	"charm.land/log/v2"
 
 	"scrapper/internal/filter"
 	"scrapper/internal/torbox"
@@ -20,13 +23,17 @@ func (s *StreamService) available(ctx context.Context, candidates []filter.Candi
 			hashes[i] = c.Result.InfoHash
 		}
 
+		start := time.Now()
 		byHash, err := s.torbox.CheckCached(ctx, hashes, q.Episode > 0)
 		if err != nil {
 			return nil, fmt.Errorf("check cache: %w", err)
 		}
 
+		before := len(results)
 		var full bool
 		results, full = s.appendAvailable(results, batch, byHash, q)
+		log.FromContext(ctx).Debug("TorBox cache batch checked", "checked", len(batch), "cached", len(byHash),
+			"cached_only", s.cachedOnly, "accepted", len(results)-before, "limit_reached", full, "duration", time.Since(start))
 		if full {
 			break
 		}

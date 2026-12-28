@@ -1,5 +1,7 @@
 package jackett
 
+import "scrapper/internal/cache"
+
 type QType string
 
 const (
@@ -21,6 +23,7 @@ type Torrent struct {
 
 type SearchQuery struct {
 	Type         QType
+	IMDBID       string
 	Title        string
 	Season       int
 	Episode      int
@@ -31,4 +34,5 @@ type Options struct {
 	BaseURL string
 	APIKey  string
 	Timeout int
+	Cache   cache.HashStore
 }

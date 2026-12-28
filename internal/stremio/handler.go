@@ -7,6 +7,9 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"time"
+
+	"charm.land/log/v2"
 
 	"scrapper/internal/jackett"
 	"scrapper/internal/stream"
@@ -49,12 +52,19 @@ func (a *Addon) streamHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	results, err := a.service.Search(r.Context(), query)
+	logger := a.logger.With("id", query.ID, "type", query.Type)
+	if query.Type == jackett.QTypeSeries {
+		logger = logger.With("season", query.Season, "episode", query.Episode)
+	}
+	start := time.Now()
+	logger.Debug("search started")
+	results, err := a.service.Search(log.WithContext(r.Context(), logger), query)
 	if err != nil {
 		a.logger.Error("search", "id", query.ID, "error", err)
 		http.Error(w, "search failed", http.StatusBadGateway)
 		return
 	}
+	logger.Debug("search finished", "streams", len(results), "duration", time.Since(start))
 
 	base := requestBaseURL(r)
 
@@ -83,20 +93,25 @@ func (a *Addon) playbackHandler(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	p, ok := a.links.get(r.PathValue("token"))
 	if !ok {
+		a.logger.Debug("playback link missing or expired")
 		http.NotFound(w, r)
 		return
 	}
+	start := time.Now()
 	link, err := a.service.Resolve(r.Context(), p)
 	switch {
 	case errors.Is(err, torbox.ErrNotReady):
+		a.logger.Debug("playback not ready", "duration", time.Since(start))
 		w.Header().Set("Retry-After", "30")
 		http.Error(w, "torrent is not ready, try again later", http.StatusServiceUnavailable)
 	case errors.Is(err, torbox.ErrNoFile):
+		a.logger.Debug("playback file not found", "season", p.Season, "episode", p.Episode, "duration", time.Since(start))
 		http.Error(w, "no matching video", http.StatusNotFound)
 	case err != nil:
 		a.logger.Error("resolve playback", "error", err)
 		http.Error(w, "playback failed", http.StatusBadGateway)
 	default:
+		a.logger.Debug("playback resolved", "cached_only", p.CachedOnly, "duration", time.Since(start))
 		http.Redirect(w, r, link, http.StatusTemporaryRedirect)
 	}
 }

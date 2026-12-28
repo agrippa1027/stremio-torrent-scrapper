@@ -11,6 +11,7 @@ import (
 	"github.com/redis/go-redis/v9"
 
 	"scrapper/config"
+	"scrapper/internal/cache"
 	"scrapper/internal/jackett"
 	"scrapper/internal/stream"
 	"scrapper/internal/stremio"
@@ -33,7 +34,7 @@ func run() error {
 
 	logger := logging.Logger(cfg.Server.LogLevel)
 
-	var cache tmdb.Cache
+	var store cache.Store
 	if cfg.Redis.Host != "" {
 		client := redis.NewClient(&redis.Options{
 			Addr:                  net.JoinHostPort(cfg.Redis.Host, strconv.Itoa(cfg.Redis.Port)),
@@ -47,10 +48,10 @@ func run() error {
 			ContextTimeoutEnabled: true,
 		})
 		defer client.Close()
-		cache = client
+		store = client
 	}
 
-	handler, err := newHandler(cfg, &http.Client{}, cache, logger)
+	handler, err := newHandler(cfg, &http.Client{}, store, logger)
 	if err != nil {
 		return err
 	}
@@ -71,12 +72,12 @@ func run() error {
 	return srv.ListenAndServe()
 }
 
-func newHandler(cfg config.Config, httpClient *http.Client, cache tmdb.Cache, logger *log.Logger) (http.Handler, error) {
+func newHandler(cfg config.Config, httpClient *http.Client, store cache.Store, logger *log.Logger) (http.Handler, error) {
 	titles, err := tmdb.New(tmdb.Options{
 		APIKey:         cfg.TMDB.APIKey,
 		BaseURL:        cfg.TMDB.BaseURL,
 		TimeoutSeconds: cfg.TMDB.TimeoutSeconds,
-	}, httpClient, cache, logger)
+	}, httpClient, store, logger)
 	if err != nil {
 		return nil, err
 	}
@@ -85,6 +86,7 @@ func newHandler(cfg config.Config, httpClient *http.Client, cache tmdb.Cache, lo
 		BaseURL: cfg.Jackett.BaseURL,
 		APIKey:  cfg.Jackett.APIKey,
 		Timeout: cfg.Jackett.Timeout,
+		Cache:   store,
 	}, httpClient)
 	if err != nil {
 		return nil, err

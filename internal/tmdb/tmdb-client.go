@@ -13,9 +13,11 @@ import (
 
 	"charm.land/log/v2"
 	"github.com/redis/go-redis/v9"
+
+	"scrapper/internal/cache"
 )
 
-func New(opts Options, httpClient *http.Client, redisClient Cache, logger *log.Logger) (*Client, error) {
+func New(opts Options, httpClient *http.Client, redisClient cache.StringStore, logger *log.Logger) (*Client, error) {
 	if strings.TrimSpace(opts.APIKey) == "" {
 		return nil, fmt.Errorf("missing TMDB API key")
 	}
@@ -54,9 +56,14 @@ func (c *Client) TitleByIMDB(ctx context.Context, imdbID string) (string, error)
 		return "", fmt.Errorf("imdb id is required")
 	}
 
+	start := time.Now()
 	cached, err := c.cachedTitle(ctx, imdbID)
-	if err != nil || cached != "" {
-		return cached, err
+	if err != nil {
+		return "", err
+	}
+	if cached != "" {
+		c.logger.Debug("TMDB title cache hit", "id", imdbID, "duration", time.Since(start))
+		return cached, nil
 	}
 
 	findRequest, err := c.newFindRequest(ctx, imdbID)
@@ -81,6 +88,7 @@ func (c *Client) TitleByIMDB(ctx context.Context, imdbID string) (string, error)
 	}
 
 	title := strings.TrimSpace(result.title())
+	c.logger.Debug("TMDB lookup finished", "id", imdbID, "found", title != "", "duration", time.Since(start))
 	if title == "" || c.redis == nil {
 		return title, nil
 	}

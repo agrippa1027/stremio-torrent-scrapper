@@ -28,6 +28,25 @@ func (f fixtureTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 	return &http.Response{StatusCode: code, Body: io.NopCloser(strings.NewReader(body)), Header: make(http.Header)}, nil
 }
 
+func (f fixtureTransport) withIndexers(ids ...string) fixtureTransport {
+	body := "<indexers>"
+	for _, id := range ids {
+		body += fmt.Sprintf(`<indexer id="%s" configured="true"/>`, id)
+	}
+	return func(r *http.Request) (int, string) {
+		if r.URL.Host == "jackett.test" {
+			switch r.URL.Query().Get("t") {
+			case "indexers":
+				return 200, body + "</indexers>"
+			case "caps":
+				return 200, `<caps><searching><movie-search available="yes" supportedParams="q"/>
+					<tv-search available="yes" supportedParams="q,season,ep"/></searching></caps>`
+			}
+		}
+		return f(r)
+	}
+}
+
 func testConfig() config.Config {
 	return config.Config{
 		TMDB:    config.TMDBOptions{APIKey: "tmdb-key", BaseURL: "https://tmdb.test/3", TimeoutSeconds: 1},
@@ -42,7 +61,7 @@ func testConfig() config.Config {
 
 func testHandler(t *testing.T, cfg config.Config, upstream fixtureTransport) http.Handler {
 	t.Helper()
-	handler, err := newHandler(cfg, &http.Client{Transport: upstream}, nil, log.Default())
+	handler, err := newHandler(cfg, &http.Client{Transport: upstream.withIndexers("example")}, nil, log.Default())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -92,6 +111,54 @@ func rss(items string) string {
 	return `<rss xmlns:torznab="http://torznab.com/schemas/2015/feed"><channel>` + items + "</channel></rss>"
 }
 
+func TestDebugLogs(t *testing.T) {
+	upstream := fixtureTransport(func(r *http.Request) (int, string) {
+		switch r.URL.Path {
+		case "/3/find/tt0903747":
+			return 200, `{"tv_results":[{"name":"Breaking Bad"}]}`
+		case "/api/v2.0/indexers/example/results/torznab":
+			if r.URL.Query().Get("ep") == "" {
+				// A malformed pack response includes private data in the library error.
+				return 502, "private-tracker-response"
+			}
+			return 200, rss(item("Breaking.Bad.S05E16.1080p", cachedHash))
+		case "/v1/api/torrents/checkcached":
+			return 200, fmt.Sprintf(`{"success":true,"data":{%q:{}}}`, cachedHash)
+		default:
+			t.Errorf("unexpected request %s", r.URL)
+			return 500, ""
+		}
+	})
+	var logs strings.Builder
+	logger := log.New(&logs)
+	logger.SetFormatter(log.LogfmtFormatter)
+	h, err := newHandler(testConfig(), &http.Client{Transport: upstream.withIndexers("example")}, nil, logger)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const url = "/stream/series/tt0903747:5:16.json"
+	logger.SetLevel(log.InfoLevel)
+	get(t, h, url, 200)
+	if logs.Len() != 0 {
+		t.Fatalf("unexpected logs at info level: %s", logs.String())
+	}
+
+	logger.SetLevel(log.DebugLevel)
+	get(t, h, url, 200)
+	get(t, h, "/torbox/stream/private-token", 404)
+	for _, want := range []string{"id=tt0903747", "kind=episode outcome=ok", "kind=season outcome=failed",
+		"candidates=1", "cached=1", "streams=1", "duration=", "playback link missing or expired"} {
+		if !strings.Contains(logs.String(), want) {
+			t.Errorf("missing %q in logs: %s", want, logs.String())
+		}
+	}
+	for _, secret := range []string{"-key", "private-", "://", "magnet:", cachedHash} {
+		if strings.Contains(logs.String(), secret) {
+			t.Errorf("debug logs exposed %q", secret)
+		}
+	}
+}
+
 func TestSeriesSearchAndPlayback(t *testing.T) {
 	cfg := testConfig()
 	creates, checks := 0, 0
@@ -100,7 +167,7 @@ func TestSeriesSearchAndPlayback(t *testing.T) {
 		switch r.URL.Path {
 		case "/3/find/tt0903747":
 			return 200, `{"tv_results":[{"name":"Breaking Bad"}]}`
-		case "/api/v2.0/indexers/all/results/torznab":
+		case "/api/v2.0/indexers/example/results/torznab":
 			if q.Get("t") != "tvsearch" || q.Get("season") != "5" || q.Get("q") != "Breaking Bad" || q.Get("apikey") != "jackett-key" {
 				t.Errorf("Jackett query: %v", q)
 			}
@@ -185,7 +252,7 @@ func TestSearchStopsWhenCacheBatchesFillLimit(t *testing.T) {
 		switch r.URL.Path {
 		case "/3/find/tt0133093":
 			return 200, `{"movie_results":[{"title":"The Matrix"}]}`
-		case "/api/v2.0/indexers/all/results/torznab":
+		case "/api/v2.0/indexers/example/results/torznab":
 			return 200, rss(movies.String())
 		case "/v1/api/torrents/checkcached":
 			checks++
@@ -223,7 +290,7 @@ func TestUncachedMovie(t *testing.T) {
 		switch r.URL.Path {
 		case "/3/find/tt0133093":
 			return 200, `{"movie_results":[{"title":"The Matrix"}]}`
-		case "/api/v2.0/indexers/all/results/torznab":
+		case "/api/v2.0/indexers/example/results/torznab":
 			if r.URL.Query().Get("t") != "movie" {
 				t.Error("expected movie search")
 			}

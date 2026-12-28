@@ -1,25 +1,20 @@
 package tmdb
 
 import (
-	"context"
 	"net/http"
 	"net/url"
 	"time"
 
 	"charm.land/log/v2"
-	"github.com/redis/go-redis/v9"
-)
 
-type Cache interface {
-	Get(context.Context, string) *redis.StringCmd
-	Set(context.Context, string, any, time.Duration) *redis.StatusCmd
-}
+	"scrapper/internal/cache"
+)
 
 type Client struct {
 	host    *url.URL
 	key     string
 	http    *http.Client
-	redis   Cache
+	redis   cache.StringStore
 	timeout time.Duration
 	logger  *log.Logger
 }

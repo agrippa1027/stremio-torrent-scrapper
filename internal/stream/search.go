@@ -4,6 +4,9 @@ package stream
 import (
 	"context"
 	"fmt"
+	"time"
+
+	"charm.land/log/v2"
 
 	"scrapper/config"
 	"scrapper/internal/filter"
@@ -34,14 +37,18 @@ func (s *StreamService) Search(ctx context.Context, q SearchQuery) ([]Result, er
 	}
 
 	query := jackett.SearchQuery{
-		Type: q.Type, Title: title, Season: q.Season, Episode: q.Episode,
+		Type: q.Type, IMDBID: q.ID, Title: title, Season: q.Season, Episode: q.Episode,
 		IncludePacks: s.filter.AllowSeasonPacks || s.filter.AllowSeriesPacks,
 	}
 	results, err := s.jackett.Search(ctx, query)
 	if err != nil {
 		return nil, err
 	}
-	return s.available(ctx, filter.Apply(results, query, s.filter), q)
+	start := time.Now()
+	candidates := filter.Apply(results, query, s.filter)
+	log.FromContext(ctx).Debug("filtered Jackett results", "results", len(results),
+		"candidates", len(candidates), "duration", time.Since(start))
+	return s.available(ctx, candidates, q)
 }
 
 func (s *StreamService) Resolve(ctx context.Context, p torbox.Playback) (string, error) {
