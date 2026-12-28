@@ -1,36 +1,13 @@
-// NOTE:
-// This is the logger package
-// currently uses charmbracelet/log
-// but should re-think the decision to use the charmbracelet/log
-// it would be better/simpler to use a standard logging library
 package logging
 
 import (
-	"context"
 	"os"
 
 	"charm.land/log/v2"
 )
 
-func Logger(level string) *log.Logger {
-	logLevel, err := log.ParseLevel(level)
-
-	if err != nil {
-		log.Fatalf("parse log level: %v", err)
-	}
-
+func Logger(level log.Level) *log.Logger {
 	logger := log.New(os.Stdout)
-	logger.SetLevel(logLevel)
+	logger.SetLevel(level)
 	return logger
-}
-
-func WithLogger(ctx context.Context, logger *log.Logger) context.Context {
-	return context.WithValue(ctx, "loggerKey", logger)
-}
-
-func FromContext(ctx context.Context) *log.Logger {
-	if logger, ok := ctx.Value("loggerKey").(*log.Logger); ok {
-		return logger
-	}
-	return Logger(os.Getenv("LOG_LEVEL"))
 }
