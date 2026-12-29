@@ -43,74 +43,80 @@ func Apply(results []jackett.Torrent, query jackett.SearchQuery, cfg config.Filt
 // Stats counts rejected rows by their first failed check.
 type Stats map[string]int
 
-// ApplyWithStats accounts for every input row once, either as a candidate or
-// as a rejection. A better duplicate displaces the previously accepted row.
+// ApplyWithStats keeps the valid copy with the most seeders for each hash.
+// Every input row counts once, either as a candidate or as a rejection.
 func ApplyWithStats(results []jackett.Torrent, query jackett.SearchQuery, cfg config.FilterConfig) ([]Candidate, Stats) {
-	title := release.NormalizeTitle(query.Title)
-	seen := make(map[string]int)
+	query.Title = release.NormalizeTitle(query.Title)
+	indexByHash := make(map[string]int)
 	candidates := make([]Candidate, 0, len(results))
 	stats := make(Stats)
 
-	for _, r := range results {
-		r.InfoHash, r.Magnet = normalizeMagnet(r.InfoHash, r.Magnet)
-		if reason := metadataRejection(r, query.Type, cfg); reason != "" {
+	for _, result := range results {
+		result.InfoHash, result.Magnet = normalizeMagnet(result.InfoHash, result.Magnet)
+		if reason := metadataRejection(result, query.Type, cfg); reason != "" {
 			stats[reason]++
 			continue
 		}
 
-		i, duplicate := seen[r.InfoHash]
-		if duplicate && candidates[i].Result.Seeds >= r.Seeds {
+		i, duplicate := indexByHash[result.InfoHash]
+		if duplicate && result.Seeds <= candidates[i].Result.Seeds {
 			stats["duplicate"]++
 			continue
 		}
 
-		info := release.Parse(r.Title)
-		switch {
-		case info.Error() != nil:
-			stats["parse_error"]++
-			continue
-		case cfg.RequireTitleMatch && !release.MatchesTitle(info.Title, title):
-			stats["title_mismatch"]++
-			continue
-		case resolutions[info.Resolution] < resolutions[cfg.MinResolution]:
-			stats["low_resolution"]++
-			continue
-		case !cfg.AllowTrashQuality && isTrashQuality(r.Title, info.Quality, cfg.TrashQualities):
-			stats["blocked_quality"]++
-			continue
-		}
-
-		kind, reason := classify(info, query)
-		switch {
-		case reason != "":
-			stats[reason]++
-			continue
-		case kind == KindSeasonPack && !cfg.AllowSeasonPacks:
-			stats["season_pack_disabled"]++
-			continue
-		case kind == KindSeriesPack && !cfg.AllowSeriesPacks:
-			stats["series_pack_disabled"]++
-			continue
-		}
-
-		if reason := sizeRejection(r, info, kind, cfg); reason != "" {
+		candidate, reason := buildCandidate(result, query, cfg)
+		if reason != "" {
 			stats[reason]++
 			continue
 		}
 
-		c := Candidate{Result: r, Info: info, Kind: kind}
-		c.Score = score(c)
 		if duplicate {
+			// Count the displaced row and preserve its position for score ties.
 			stats["duplicate"]++
-			candidates[i] = c
-			continue
+			candidates[i] = candidate
+		} else {
+			indexByHash[result.InfoHash] = len(candidates)
+			candidates = append(candidates, candidate)
 		}
-		seen[r.InfoHash] = len(candidates)
-		candidates = append(candidates, c)
 	}
 
-	slices.SortStableFunc(candidates, func(a, b Candidate) int { return cmp.Compare(b.Score, a.Score) })
+	slices.SortStableFunc(candidates, func(a, b Candidate) int {
+		return cmp.Compare(b.Score, a.Score)
+	})
 	return candidates, stats
+}
+
+// buildCandidate expects a normalized query title and returns the first failed check.
+func buildCandidate(r jackett.Torrent, query jackett.SearchQuery, cfg config.FilterConfig) (Candidate, string) {
+	info := release.Parse(r.Title)
+	switch {
+	case info.Error() != nil:
+		return Candidate{}, "parse_error"
+	case cfg.RequireTitleMatch && !release.MatchesTitle(info.Title, query.Title):
+		return Candidate{}, "title_mismatch"
+	case resolutions[info.Resolution] < resolutions[cfg.MinResolution]:
+		return Candidate{}, "low_resolution"
+	case !cfg.AllowTrashQuality && isTrashQuality(r.Title, info.Quality, cfg.TrashQualities):
+		return Candidate{}, "blocked_quality"
+	}
+
+	kind, reason := classify(info, query)
+	switch {
+	case reason != "":
+		return Candidate{}, reason
+	case kind == KindSeasonPack && !cfg.AllowSeasonPacks:
+		return Candidate{}, "season_pack_disabled"
+	case kind == KindSeriesPack && !cfg.AllowSeriesPacks:
+		return Candidate{}, "series_pack_disabled"
+	}
+
+	if reason := sizeRejection(r, info, kind, cfg); reason != "" {
+		return Candidate{}, reason
+	}
+
+	candidate := Candidate{Result: r, Info: info, Kind: kind}
+	candidate.Score = score(candidate)
+	return candidate, ""
 }
 
 func isTrashQuality(title, quality string, blocked []string) bool {
