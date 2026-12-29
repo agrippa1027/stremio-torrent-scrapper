@@ -52,9 +52,9 @@ func formatStream(r stream.Result, url string) videoStream {
 		title += " — " + group
 	}
 
-	status := "TorBox cached"
+	status := "TB cached"
 	if !r.Cached {
-		status = "Add to TorBox"
+		status = "TB add"
 	}
 	seeds := fmt.Sprintf("%d seeds", r.Seeds)
 	if r.Seeds == 1 {
